@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="" data-outline="auto">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src folio://app; style-src folio://app 'unsafe-inline'; img-src folio: data:{{REMOTE}}; media-src folio:; font-src folio://app data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width">
+<link rel="stylesheet" href="vendor/katex.min.css">
+<link rel="stylesheet" href="reader.css">
+</head>
+<body>
+<main id="page"><header id="head"></header><article id="doc"></article></main>
+<nav id="outline" class="none" aria-label="目录"></nav>
+<div id="pop" role="note"></div>
+<div id="status"></div>
+<div id="zoom"></div>
+<script src="vendor/markdown-it.min.js"></script>
+<script src="markdown.js"></script>
+<script src="reader.js"></script>
+</body>
+</html>

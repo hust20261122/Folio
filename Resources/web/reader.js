@@ -1,0 +1,896 @@
+/*
+ * Folio · reading surface
+ *
+ * Owns the DOM: sanitises and mounts the blocks produced by markdown.js, patches them in
+ * place when the file changes on disk, and runs the outline, find, math, highlighting,
+ * diagrams and zoom. Native talks to it through `window.folio`; it answers through the
+ * `folio` message handler. It never writes anything anywhere.
+ */
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const root = document.documentElement;
+  const page = $('page'), doc = $('doc'), head = $('head');
+  const outline = $('outline'), pop = $('pop'), status = $('status'), zoom = $('zoom');
+  const { parse, isCJK, escapeHtml } = window.FolioMarkdown;
+
+  const bridge = window.webkit?.messageHandlers?.folio;
+  const native = (type, data = {}) => {
+    try { return Promise.resolve(bridge?.postMessage({ type, ...data })); } catch { return Promise.resolve(null); }
+  };
+
+  let current = null;       // payload of the open document
+  let shown = null;         // path of the document whose blocks are on screen
+  let renderToken = 0;      // invalidates async work of a previous document
+  let headings = [];
+
+  // ───────────────────────────── Lazy libraries ─────────────────────────────
+
+  const loaded = new Map();
+  function script(src) {
+    if (!loaded.has(src)) {
+      loaded.set(src, new Promise((ok, fail) => {
+        const s = document.createElement('script');
+        s.src = src; s.onload = ok; s.onerror = () => { loaded.delete(src); fail(new Error(src)); };
+        document.head.appendChild(s);
+      }));
+    }
+    return loaded.get(src);
+  }
+  const need = {
+    highlight: () => script('vendor/highlight.min.js'),
+    math: () => script('vendor/katex.min.js').then(() => script('vendor/katex-mhchem.min.js')),
+    mermaid: () => script('vendor/mermaid.min.js'),
+  };
+
+  // ───────────────────────────── Sanitising ─────────────────────────────
+
+  const DROP = 'script,style,iframe,object,embed,applet,frame,frameset,link,meta,base,title,textarea,select,template,noscript,foreignObject,portal,dialog';
+  const ASSET = /^(?:IMG|VIDEO|AUDIO|SOURCE)$/;
+
+  function assetURL(src, wiki) {
+    const q = new URLSearchParams({ d: current.dir, [wiki ? 'w' : 'p']: src, v: String(current.version || 0) });
+    return 'folio://file/?' + q;
+  }
+
+  function sanitize(fragment) {
+    fragment.querySelectorAll(DROP).forEach((n) => n.remove());
+    fragment.querySelectorAll('form').forEach((f) => f.replaceWith(...f.childNodes));
+    fragment.querySelectorAll('input').forEach((i) => {
+      if (i.type === 'checkbox') i.disabled = true; else i.remove();
+    });
+    for (const el of fragment.querySelectorAll('*')) {
+      for (const { name, value } of [...el.attributes]) {
+        const n = name.toLowerCase();
+        if (n.startsWith('on') || n === 'srcdoc' || n === 'srcset' || n === 'formaction' || n === 'autofocus') el.removeAttribute(name);
+        else if (n === 'style' && /position|z-index|url\(|expression|@import/i.test(value)) el.removeAttribute(name);
+        else if ((n === 'href' || n === 'xlink:href') && /^\s*(?:javascript|vbscript|data):/i.test(value)) el.removeAttribute(name);
+      }
+      if (ASSET.test(el.tagName) && el.hasAttribute('src')) rewriteAsset(el);
+    }
+  }
+
+  function rewriteAsset(el) {
+    const src = el.getAttribute('src').trim();
+    const wiki = el.hasAttribute('data-wiki');
+    if (/^data:(?:image|audio|video)\//i.test(src)) return;
+    if (/^(?:https?:)?\/\//i.test(src)) {
+      if (current.remoteImages && el.tagName === 'IMG') { el.loading = 'lazy'; el.dataset.remote = src; return; }
+      const a = document.createElement('a');
+      a.className = 'remote';
+      a.href = el.closest('a')?.getAttribute('href') || src;
+      a.title = src;
+      let host = ''; try { host = new URL(src, 'https://x').host; } catch {}
+      a.textContent = el.getAttribute('alt') || host;
+      const outer = el.closest('a');
+      (outer && outer.childNodes.length === 1 && outer.parentNode ? outer : el).replaceWith(a);
+      return;
+    }
+    if (/^[a-z][\w+.-]*:/i.test(src) && !/^file:/i.test(src)) { el.removeAttribute('src'); return; }
+    if (el.tagName === 'IMG' && /\.(mp4|mov|m4v|webm|mp3|m4a|wav|ogg)(?:[?#]|$)/i.test(src)) {
+      const media = document.createElement(/\.(mp3|m4a|wav|ogg)/i.test(src) ? 'audio' : 'video');
+      media.controls = true; media.preload = 'metadata';
+      media.src = assetURL(src, wiki);
+      el.replaceWith(media);
+      return;
+    }
+    el.setAttribute('src', assetURL(src, wiki));
+    el.dataset.path = src;
+    if (el.tagName === 'IMG') el.decoding = 'async';
+  }
+
+  // ───────────────────────────── Mounting blocks ─────────────────────────────
+
+  function mount(block) {
+    const t = document.createElement('template');
+    t.innerHTML = block.html;
+    const frag = t.content;
+    sanitize(frag);
+    const loose = [...frag.childNodes].some((n) => n.nodeType === 3 && n.data.trim());
+    let node;
+    if (frag.childElementCount === 1 && !loose) node = frag.firstElementChild;
+    else {
+      node = document.createElement('div');
+      node.append(frag);
+    }
+    node._sig = block.html;
+    node._line = block.line;
+    return node;
+  }
+
+  function figures(node) {
+    // A paragraph that only holds an image is a figure; its alt text is the caption.
+    const ps = node.matches('p') ? [node] : node.querySelectorAll('p');
+    for (const p of ps) {
+      const imgs = p.querySelectorAll(':scope > img, :scope > a > img');
+      if (!imgs.length || p.textContent.trim()) continue;
+      p.classList.add('figure');
+      if (imgs.length === 1) {
+        const alt = imgs[0].title || imgs[0].alt;
+        if (alt && !/^(?:image|img|screenshot|图片|alt text)?$/i.test(alt) && !/\.\w{3,4}$/.test(alt)) p.dataset.caption = alt;
+      } else p.classList.add('gallery');
+    }
+  }
+
+  const width = (s) => { let n = 0; for (const ch of s) n += isCJK(ch.codePointAt(0)) ? 2 : 1; return n; };
+  const NUMERIC = /^[-+±~≈<>≤≥]?\s*[$¥€£]?\s*\d[\d,.]*\s*(?:%|‰|°|×|x|[a-zA-Zµ/]{1,5}|[\u4e00-\u9fa5]{1,2})?$/;
+
+  function tables(node) {
+    const list = node.matches('.table') ? [node] : node.querySelectorAll('.table, table');
+    for (const wrap of list) {
+      const table = wrap.matches('table') ? wrap : wrap.querySelector('table');
+      if (!table || table._done) continue;
+      table._done = true;
+      table.querySelectorAll('code').forEach((c) => { if (c.textContent.length <= 28 && !/\s/.test(c.textContent)) c.classList.add('w'); });
+      const ths = table.tHead?.rows[0]?.cells || [];
+      const rows = [...(table.tBodies[0]?.rows || [])];
+      for (let c = 0; c < ths.length; c++) {
+        let longest = width(ths[c].textContent), numeric = rows.length > 1, any = false;
+        for (const r of rows) {
+          const text = r.cells[c]?.textContent.trim() || '';
+          longest = Math.max(longest, width(text));
+          if (text && text !== '-' && text !== '—') { any = true; if (!NUMERIC.test(text)) numeric = false; }
+        }
+        ths[c].style.minWidth = `calc(${Math.min(longest * 0.54, 13).toFixed(1)}em + 24px)`;
+        if (numeric && any && !ths[c].style.textAlign) {
+          ths[c].classList.add('num');
+          rows.forEach((r) => r.cells[c]?.classList.add('num'));
+        }
+      }
+    }
+  }
+
+  // ───────────────────────────── Math ─────────────────────────────
+
+  function math(node) {
+    const list = node.matches('.math') ? [node] : node.querySelectorAll('.math');
+    for (const el of list) {
+      if (el._done) continue;
+      el._done = true;
+      try {
+        window.katex.render(el.dataset.tex, el, {
+          displayMode: el.classList.contains('math-display'), throwOnError: true, strict: false, trust: false, output: 'html',
+        });
+      } catch (e) {
+        el.textContent = el.dataset.tex;
+        el.classList.add('math-error');
+        el.title = String(e.message || e).replace(/^KaTeX parse error:\s*/, '');
+      }
+    }
+  }
+
+  // ───────────────────────────── Code ─────────────────────────────
+
+  const LANG = {
+    js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'typescript', tsx: 'typescript',
+    py: 'python', rb: 'ruby', rs: 'rust', sh: 'bash', zsh: 'bash', fish: 'bash', console: 'shell', terminal: 'shell',
+    yml: 'yaml', md: 'markdown', mdx: 'markdown', objc: 'objectivec', 'objective-c': 'objectivec', 'c++': 'cpp', cc: 'cpp', h: 'cpp', hpp: 'cpp',
+    cs: 'csharp', kt: 'kotlin', kts: 'kotlin', html: 'xml', htm: 'xml', svg: 'xml', vue: 'xml', svelte: 'xml', plist: 'xml',
+    toml: 'ini', conf: 'ini', env: 'bash', dotenv: 'bash', make: 'makefile', mk: 'makefile', docker: 'dockerfile', containerfile: 'dockerfile',
+    proto: 'protobuf', tf: 'hcl', ps1: 'powershell', pwsh: 'powershell', bat: 'dos', cmd: 'dos', gql: 'graphql', jsonc: 'json', json5: 'json', jsonl: 'json',
+    ex: 'elixir', exs: 'elixir', erl: 'erlang', hs: 'haskell', jl: 'julia', pl: 'perl', tex: 'latex', patch: 'diff', postgres: 'pgsql', postgresql: 'pgsql',
+    sqlite: 'sql', mysql: 'sql', golang: 'go', ps: 'powershell', vb: 'vbnet', wat: 'wasm', asm: 'x86asm', nginxconf: 'nginx', viml: 'vim', clj: 'clojure',
+  };
+  const PLAIN = new Set(['', 'text', 'txt', 'plain', 'plaintext', 'output', 'log', 'ascii', 'tree', 'none', 'diagram', 'prompt']);
+  const EXTRA = new Set(('dockerfile protobuf powershell dos elixir erlang haskell julia latex pgsql nginx vim clojure dart scala groovy gradle cmake ' +
+    'matlab http apache applescript awk fortran ocaml fsharp elm lisp scheme prolog verilog vhdl x86asm armasm solidity handlebars twig stylus ' +
+    'properties qml nix crystal d delphi tcl thrift processing mathematica sas stata gherkin glsl accesslog django erb haml puppet reasonml').split(' '));
+
+  let cellFor = 0, cellSize = 8;
+  function cellWidth() {
+    if (cellFor !== renderToken) { cellFor = renderToken; cellSize = parseFloat(getComputedStyle(doc).fontSize) * .84 * .602; }
+    return cellSize;
+  }
+
+  async function highlight(fig, token) {
+    if (fig._done) return;
+    fig._done = true;
+    const code = fig.querySelector('pre > code');
+    const raw = code.textContent;
+    let lang = fig.dataset.lang || '';
+    // Hide the language label where the first line of code runs underneath it.
+    let room = doc.clientWidth - 70;
+    for (let li = fig.closest('li'); li; li = li.parentElement.closest('li')) room -= 26;
+    if ((width(raw.split('\n', 1)[0]) + lang.length) * cellWidth() > room) fig.classList.add('snug');
+    lang = LANG[lang] || lang;
+    if (/[\u2500-\u257f\u2580-\u259f]/.test(raw) && (PLAIN.has(lang) || !window.hljs?.getLanguage(lang))) { diagram(fig, code, raw); return; }
+    if (PLAIN.has(lang) || raw.length > 200000) return;
+    if (!window.hljs.getLanguage(lang)) {
+      if (!EXTRA.has(lang)) return;
+      try { await script(`vendor/languages/${lang}.min.js`); } catch { return; }
+      if (token !== renderToken || !window.hljs.getLanguage(lang)) return;
+    }
+    code.innerHTML = window.hljs.highlight(raw, { language: lang, ignoreIllegals: true }).value;
+  }
+
+  // Box drawings made by agents assume a terminal grid: CJK = 2 cells, the rest = 1.
+  // Proportional fallback fonts break that, so every off-grid glyph is spaced back onto it.
+  const measure = document.createElement('canvas').getContext('2d');
+  function diagram(fig, code, raw) {
+    fig.classList.add('diagram');
+    const style = getComputedStyle(code);
+    measure.font = `${style.fontSize} ${style.fontFamily}`;
+    const cell = measure.measureText('0').width;
+    const cache = new Map();
+    const off = (ch) => {
+      if (!cache.has(ch)) {
+        const cp = ch.codePointAt(0);
+        const cells = isCJK(cp) || /\p{Emoji_Presentation}/u.test(ch) ? 2 : 1;
+        const w = measure.measureText(ch).width;
+        cache.set(ch, Math.abs(w - cells * cell) < 0.05 ? 0 : cells);
+      }
+      return cache.get(ch);
+    };
+    let html = '', run = '', cells = 0;
+    const flush = () => {
+      if (run) html += cells === 2 ? `<i class="w2">${run}</i>` : cells === 1 ? `<i class="w1">${run}</i>` : escapeHtml(run);
+      run = '';
+    };
+    for (const ch of raw) {
+      const c = ch.codePointAt(0) < 0x80 ? 0 : off(ch);
+      if (c !== cells || c) flush();       // off-grid glyphs get one box each
+      cells = c;
+      run += ch;
+    }
+    flush();
+    code.innerHTML = html;
+  }
+
+  // ───────────────────────────── Mermaid ─────────────────────────────
+
+  let mermaidTheme = null, mermaidSeq = 0;
+  function mermaidConfig() {
+    const v = (n) => getComputedStyle(root).getPropertyValue(n).trim();
+    const dark = root.classList.contains('dark');
+    return {
+      startOnLoad: false, securityLevel: 'strict', theme: 'base', fontFamily: v('--font-ui'),
+      flowchart: { curve: 'basis', padding: 14, htmlLabels: false }, sequence: { mirrorActors: false },
+      themeVariables: {
+        darkMode: dark, background: v('--bg'), fontSize: '14px', fontFamily: v('--font-ui'),
+        primaryColor: v('--surface'), primaryTextColor: v('--text'), primaryBorderColor: v('--text-3'),
+        secondaryColor: v('--accent-soft-solid'), secondaryTextColor: v('--text'), secondaryBorderColor: v('--accent'),
+        tertiaryColor: v('--bg'), tertiaryTextColor: v('--text'), tertiaryBorderColor: v('--line'),
+        lineColor: v('--text-2'), textColor: v('--text'), mainBkg: v('--surface'), nodeBorder: v('--text-3'),
+        clusterBkg: v('--list'), clusterBorder: v('--line'), titleColor: v('--text'), edgeLabelBackground: v('--bg'),
+        actorBkg: v('--surface'), actorBorder: v('--text-3'), actorTextColor: v('--text'), actorLineColor: v('--line'),
+        signalColor: v('--text-2'), signalTextColor: v('--text'), labelBoxBkgColor: v('--surface'), labelBoxBorderColor: v('--line'),
+        labelTextColor: v('--text'), loopTextColor: v('--text'), noteBkgColor: v('--accent-soft-solid'), noteBorderColor: v('--accent'),
+        noteTextColor: v('--text'), activationBkgColor: v('--accent-soft-solid'), activationBorderColor: v('--accent'),
+      },
+    };
+  }
+
+  async function drawMermaid(fig, token) {
+    if (fig._theme === root.dataset.theme) return;
+    fig._theme = root.dataset.theme;
+    const src = fig.dataset.src;
+    try {
+      await need.mermaid();
+      if (mermaidTheme !== root.dataset.theme) {
+        window.mermaid.initialize(mermaidConfig());
+        mermaidTheme = root.dataset.theme;
+      }
+      const { svg } = await window.mermaid.render('mmd-' + ++mermaidSeq, src);
+      if (token !== renderToken) return;
+      const holder = document.createElement('div');
+      holder.className = 'mmd';
+      holder.innerHTML = svg;
+      holder.querySelectorAll('script').forEach((n) => n.remove());
+      const el = holder.querySelector('svg');
+      const box = el?.viewBox?.baseVal;
+      if (el && box?.width) { el.removeAttribute('height'); el.setAttribute('width', '100%'); el.style.maxWidth = Math.round(box.width) + 'px'; }
+      keepAnchor(() => { fig.replaceChildren(holder); fig.classList.add('ready'); });
+    } catch (e) {
+      if (token !== renderToken) return;
+      fig.classList.add('failed');
+      fig.title = 'Mermaid 语法错误，显示源码：' + String(e?.message || e).split('\n')[0];
+    }
+  }
+
+  // ───────────────────────────── Enhancing (eager near the viewport) ─────────────────────────────
+
+  const near = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      near.unobserve(e.target);
+      const t = e.target;
+      if (t.matches('.mermaid')) drawMermaid(t, renderToken);
+      else if (t.matches('figure.code')) highlight(t, renderToken);
+      else math(t);
+    }
+  }, { rootMargin: '1200px 0px' });
+
+  function enhance(node, eager) {
+    figures(node);
+    tables(node);
+    const each = (sel, fn) => { if (node.matches(sel)) fn(node); node.querySelectorAll(sel).forEach(fn); };
+    each('figure.code', (f) => (eager ? highlight(f, renderToken) : near.observe(f)));
+    each('figure.mermaid', (f) => near.observe(f));
+    if (eager) math(node); else each('.math', (m) => near.observe(m));
+  }
+
+  // ───────────────────────────── Header: byline + properties ─────────────────────────────
+
+  function count(source) {
+    const text = source.replace(/```[\s\S]*?```/g, ' ').replace(/<[^>]+>/g, ' ').replace(/https?:\/\/\S+/g, ' ');
+    const cjk = (text.match(/[\u3400-\u9fff\uf900-\ufaff]/g) || []).length;
+    const words = (text.match(/[A-Za-z0-9][\w'’-]*/g) || []).length;
+    return { cjk, words, total: cjk + words, minutes: Math.max(1, Math.round(cjk / 420 + words / 230)) };
+  }
+
+  function buildHead(p, props, stats, hasTitle) {
+    const bits = [];
+    const b = p.byline || {};
+    if (b.agent) bits.push(`<span class="agent" style="--c:${escapeHtml(b.color || '')}"><i></i>${escapeHtml(b.agent)}</span>`);
+    if (b.project) bits.push(`<span>${escapeHtml(b.project)}</span>`);
+    if (b.modified) bits.push(`<time title="${escapeHtml(b.modifiedFull || '')}">${escapeHtml(b.modified)}</time>`);
+    if (stats.total) bits.push(`<span>${stats.total.toLocaleString()} 字 · ${stats.minutes} 分钟</span>`);
+    let html = `<div class="byline">${bits.join('')}</div>`;
+    if (!hasTitle) html += `<h1 class="inline-title">${escapeHtml(p.title || '')}</h1>`;
+    const shown = props.filter((x) => (x.list ? x.list.length : x.value) && !/^(?:title|cssclass(?:es)?|aliases?)$/i.test(x.key));
+    if (shown.length) {
+      const cell = (x) => x.list
+        ? x.list.map((v) => `<b>${escapeHtml(v)}</b>`).join('')
+        : /^(?:true|false)$/i.test(x.value) ? `<b>${x.value.toLowerCase() === 'true' ? '是' : '否'}</b>`
+        : /^https?:\/\/\S+$/.test(x.value) ? `<a href="${escapeHtml(x.value)}">${escapeHtml(x.value)}</a>`
+        : escapeHtml(x.value);
+      const rows = shown.map((x) => `<div><dt>${escapeHtml(x.key)}</dt><dd${x.raw ? ' class="raw"' : ''}>${cell(x)}</dd></div>`).join('');
+      html += `<dl class="props${shown.length > 6 ? ' many' : ''}">${rows}</dl>`;
+    }
+    head.innerHTML = html;
+  }
+
+  // ───────────────────────────── Load & live update ─────────────────────────────
+
+  async function prepareLibraries(blocks) {
+    const html = blocks.map((b) => b.html);
+    const jobs = [];
+    if (html.some((h) => h.includes('class="math'))) jobs.push(need.math());
+    if (html.some((h) => h.includes('<figure class="code'))) jobs.push(need.highlight());
+    await Promise.all(jobs).catch(() => {});
+  }
+
+  function describe(blocks, source) {
+    const stats = count(source);
+    root.classList.toggle('zh', stats.cjk > stats.words * 0.25);
+    const firstH1 = blocks.slice(0, 6).some((b) => /<h1[\s>]/i.test(b.html));
+    return { stats, hasTitle: firstH1 };
+  }
+
+  // Yields to rendering and input. Unlike a timer it is not slowed down while the window is hidden.
+  const channel = new MessageChannel(), waiting = [];
+  channel.port1.onmessage = () => waiting.shift()?.();
+  const breathe = () => new Promise((go) => { waiting.push(go); channel.port2.postMessage(0); });
+
+  async function load(p) {
+    const started = performance.now();
+    const token = ++renderToken;
+    current = p;
+    closeZoom(); hidePop(); clearFind(false); status.classList.remove('on');
+    const { blocks, props, headings: hs } = parse(p.source, { breaks: !!p.breaks });
+    const parsed = performance.now();
+    await prepareLibraries(blocks);
+    if (token !== renderToken) return null;
+
+    near.disconnect();
+    const { stats, hasTitle } = describe(blocks, p.source);
+    buildHead(p, props, stats, hasTitle);
+    page.classList.toggle('empty', !blocks.length);
+
+    const weight = p.source.length;
+    const eager = weight < 120000;
+    const target = p.line ? Math.max(0, blocks.findIndex((b, i) => b.line <= p.line && (blocks[i + 1]?.line || Infinity) > p.line)) : (p.scroll?.i || 0);
+    const firstBatch = weight < 400000 ? blocks.length : Math.max(160, target + 60);
+
+    const frag = document.createDocumentFragment();
+    const nodes = blocks.slice(0, firstBatch).map(mount);
+    frag.append(...nodes);
+    doc.replaceChildren(frag);
+    shown = p.path;
+    nodes.forEach((n) => enhance(n, eager));
+    setHeadings(hs);
+    page.classList.remove('enter'); void page.offsetWidth; page.classList.add('enter');
+
+    if (p.query) { runFind(p.query, { line: p.line }); }
+    else if (p.line) scrollToNode(doc.children[target], false);
+    else if (p.hash) jump(p.hash, false);
+    else restore(p.scroll);
+
+    // The rest of a very long document is built off-screen in short slices, so reading can start
+    // at once, and then joins the page in one go: every insertion costs a layout of the whole page.
+    if (firstBatch < blocks.length) {
+      const rest = document.createDocumentFragment();
+      for (let at = firstBatch; at < blocks.length;) {
+        await breathe();
+        if (token !== renderToken) return null;
+        for (const until = performance.now() + 12; at < blocks.length && performance.now() < until;) rest.append(mount(blocks[at++]));
+      }
+      const more = [...rest.children];
+      more.forEach((n) => enhance(n, false));
+      doc.append(rest);
+      measureHeadings();
+    }
+    resolveWiki(token);
+    const ms = performance.now() - started;
+    native('rendered', { path: p.path, ms, parse: parsed - started, blocks: blocks.length, total: stats.total, minutes: stats.minutes });
+    return { ms, blocks: blocks.length };
+  }
+
+  /** The file changed on disk: keep every unchanged block, fade in the new ones, hold the scroll position. */
+  async function update(p) {
+    // A change can arrive while the first load is still waiting for its libraries: nothing to patch yet.
+    if (shown !== p.path) return load(current?.path === p.path ? { ...current, ...p } : p);
+    const token = ++renderToken;
+    current = { ...current, ...p };
+    const { blocks, props, headings: hs } = parse(p.source, { breaks: !!current.breaks });
+    await prepareLibraries(blocks);
+    if (token !== renderToken) return null;
+    const { stats, hasTitle } = describe(blocks, p.source);
+
+    const old = [...doc.children];
+    let a = 0;
+    while (a < old.length && a < blocks.length && old[a]._sig === blocks[a].html) { old[a]._line = blocks[a].line; a++; }
+    let oz = old.length, nz = blocks.length;
+    while (oz > a && nz > a && old[oz - 1]._sig === blocks[nz - 1].html) { oz--; nz--; old[oz]._line = blocks[nz].line; }
+
+    const pinnedToEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 80 && scrollY > 0;
+    const pool = new Map();
+    old.slice(a, oz).forEach((n) => pool.set(n._sig, [...(pool.get(n._sig) || []), n]));
+    const fresh = [];
+    const middle = blocks.slice(a, nz).map((b) => {
+      const reuse = pool.get(b.html)?.shift();
+      if (reuse) { reuse._line = b.line; return reuse; }
+      const n = mount(b);
+      fresh.push(n);
+      return n;
+    });
+    keepAnchor(() => {
+      buildHead(current, props, stats, hasTitle);
+      const before = old[oz] || null;
+      old.slice(a, oz).forEach((n) => { if (!middle.includes(n)) n.remove(); });
+      middle.forEach((n) => doc.insertBefore(n, before));
+      fresh.forEach((n) => { enhance(n, true); n.classList.add('fresh'); n.addEventListener('animationend', () => n.classList.remove('fresh'), { once: true }); });
+    });
+    page.classList.toggle('empty', !blocks.length);
+    setHeadings(hs);
+    if (pinnedToEnd) scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
+    if (find.query) runFind(find.query, { keep: true });
+    resolveWiki(token);
+    return { changed: fresh.length };
+  }
+
+  async function resolveWiki(token) {
+    const links = [...doc.querySelectorAll('a.wikilink')];
+    if (!links.length) return;
+    const names = [...new Set(links.map((a) => a.dataset.wiki.split('#')[0]).filter(Boolean))];
+    const map = await native('resolve', { names, dir: current.dir });
+    if (token !== renderToken || !map) return;
+    for (const a of links) {
+      const name = a.dataset.wiki.split('#')[0];
+      a.classList.toggle('missing', !!name && !map[name]);
+    }
+  }
+
+  // ───────────────────────────── Scroll memory ─────────────────────────────
+
+  function topBlock() {
+    const kids = doc.children;
+    let lo = 0, hi = kids.length - 1, best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (kids[mid].getBoundingClientRect().top <= 8) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return { i: best, node: kids[best] };
+  }
+
+  function keepAnchor(change) {
+    const { node } = topBlock();
+    const before = node?.isConnected && scrollY > 4 ? node.getBoundingClientRect().top : null;
+    change();
+    if (before != null && node.isConnected) {
+      const delta = node.getBoundingClientRect().top - before;
+      if (Math.abs(delta) > 0.5) scrollBy(0, delta);
+    }
+  }
+
+  function restore(s) {
+    const node = s && s.i >= 0 ? doc.children[s.i] : null;
+    if (!node || (s.i === 0 && s.dy >= 0)) { scrollTo(0, 0); return; }
+    scrollTo(0, node.getBoundingClientRect().top + scrollY - s.dy);
+  }
+
+  let scrollTimer = 0;
+  addEventListener('scroll', () => {
+    hidePop();
+    trackOutline();
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(() => {
+      if (!current) return;
+      const { i, node } = topBlock();
+      const max = document.documentElement.scrollHeight - innerHeight;
+      native('scroll', {
+        path: current.path, i: scrollY < 4 ? 0 : i, dy: scrollY < 4 || !node ? 0 : Math.round(node.getBoundingClientRect().top),
+        progress: max > 4 ? Math.min(1, scrollY / max) : 1,
+      });
+    }, 180);
+  }, { passive: true });
+
+  function scrollToNode(node, smooth = true) {
+    if (!node) return;
+    for (let d = node.closest('details:not([open])'); d; d = d.parentElement?.closest('details:not([open])')) d.open = true;
+    const top = node.getBoundingClientRect().top + scrollY - 28;
+    scrollTo({ top, behavior: smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'instant' });
+  }
+
+  function jump(id, smooth = true) {
+    id = decodeURIComponentSafe(id.replace(/^#/, ''));
+    const esc = CSS.escape(id);
+    const node = doc.querySelector('#' + esc) || doc.querySelector(`a[name="${esc}"]`) ||
+      [...doc.querySelectorAll('h1,h2,h3,h4,h5,h6')].find((h) => h.textContent.trim() === id || h.id === FolioMarkdown.slugify(id));
+    if (!node) return false;
+    scrollToNode(node, smooth);
+    node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
+    return true;
+  }
+  function decodeURIComponentSafe(s) { try { return decodeURIComponent(s); } catch { return s; } }
+
+  // ───────────────────────────── Outline ─────────────────────────────
+
+  let marks = [];
+  function setHeadings(list) {
+    const h1s = list.filter((h) => h.level === 1);
+    let items = h1s.length === 1 && list[0] === h1s[0] ? list.slice(1) : list;
+    items = items.filter((h) => h.text && !h.nested);
+    const min = Math.min(...items.map((h) => h.level), 6);
+    items = items.filter((h) => h.level <= min + 2);
+    headings = items;
+    outline.classList.toggle('none', items.length < 2);
+    outline.innerHTML = '<div class="rail"></div><div class="panel"><div class="scroll"></div></div>';
+    const rail = outline.firstChild, list2 = outline.querySelector('.scroll');
+    rail.innerHTML = items.length <= 48 ? items.map((h) => `<i class="l${h.level - min}"></i>`).join('') : '';
+    if (items.length > 48) rail.innerHTML = items.filter((h) => h.level === min).slice(0, 48).map(() => '<i class="l0"></i>').join('');
+    list2.innerHTML = items.map((h) => `<a class="l${h.level - min}" href="#${escapeHtml(h.id)}" title="${escapeHtml(h.text)}">${escapeHtml(h.text)}</a>`).join('');
+    const toc = doc.querySelectorAll('p');
+    for (const p of toc) {
+      if (/^\[{1,2}toc\]{1,2}$/i.test(p.textContent.trim())) {
+        p.className = 'toc-inline';
+        p.innerHTML = items.map((h) => `<a class="l${h.level - min}" href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a>`).join('');
+      }
+    }
+    measureHeadings();
+    native('outline', { count: items.length });
+  }
+
+  function measureHeadings() {
+    marks = headings.map((h) => {
+      const n = doc.querySelector('#' + CSS.escape(h.id));
+      return n ? n.getBoundingClientRect().top + scrollY : 0;
+    });
+    trackOutline();
+  }
+  let measureTimer = 0;
+  new ResizeObserver(() => { clearTimeout(measureTimer); measureTimer = setTimeout(measureHeadings, 80); }).observe(doc);
+
+  // The contents list sits beside the text when both fit; otherwise it folds into the rail.
+  function layout() {
+    root.classList.toggle('pin-outline', innerWidth >= page.offsetWidth + 2 * 238);
+  }
+  addEventListener('resize', layout);
+
+  let activeIndex = -1;
+  function trackOutline() {
+    if (!marks.length) { activeIndex = -1; return; }
+    const y = scrollY + 90;
+    const atEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 4;
+    let i = -1;
+    while (i + 1 < marks.length && marks[i + 1] <= y) i++;
+    if (atEnd && scrollY > 0) i = marks.length - 1;
+    const links = outline.querySelectorAll('.scroll a');
+    if (i === activeIndex && links[i]?.classList.contains('on')) return;
+    activeIndex = i;
+    links.forEach((a, k) => a.classList.toggle('on', k === i));
+    outline.querySelectorAll('.rail i').forEach((a, k) => a.classList.toggle('on', k === i));
+    const on = links[i];
+    if (on) {
+      const box = on.parentElement;
+      if (on.offsetTop < box.scrollTop + 24 || on.offsetTop + on.offsetHeight > box.scrollTop + box.clientHeight - 24) {
+        box.scrollTop = on.offsetTop - box.clientHeight / 2;
+      }
+    }
+  }
+
+  // ───────────────────────────── Find ─────────────────────────────
+
+  const find = { query: '', ranges: [], index: -1 };
+  const supportsHighlights = typeof Highlight !== 'undefined' && CSS.highlights;
+
+  function collect(query) {
+    const needle = query.toLowerCase();
+    const ranges = [];
+    const walker = document.createTreeWalker(page, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => (n.parentElement.closest('figcaption, .katex-mathml, svg, .byline, .co-icon') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    });
+    // Join the text of each leaf block so matches may span <strong>, highlighted tokens, …
+    const BLOCK = 'p,li,h1,h2,h3,h4,h5,h6,td,th,pre,dt,dd,summary,.co-title,.math-block,div';
+    let group = [], owner = null;
+    const scan = () => {
+      if (!group.length) return;
+      let text = '';
+      const at = group.map((n) => { const s = text.length; text += n.data; return s; });
+      const low = text.toLowerCase();
+      if (low.length === text.length) {
+        let i = -1, k = 0;
+        while ((i = low.indexOf(needle, i + 1)) >= 0) {
+          const end = i + needle.length;
+          while (k + 1 < at.length && at[k + 1] <= i) k++;
+          let e = k;
+          while (e + 1 < at.length && at[e + 1] < end) e++;
+          const r = document.createRange();
+          r.setStart(group[k], i - at[k]);
+          r.setEnd(group[e], end - at[e]);
+          ranges.push(r);
+          i = end - 1;
+          if (ranges.length >= 5000) return;
+        }
+      }
+      group = [];
+    };
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const o = n.parentElement.closest(BLOCK);
+      if (o !== owner) { scan(); group = []; owner = o; }
+      group.push(n);
+      if (ranges.length >= 5000) break;
+    }
+    scan();
+    return ranges;
+  }
+
+  function runFind(query, { line = 0, keep = false } = {}) {
+    if (!query) { clearFind(); return { total: 0, index: 0 }; }
+    const previous = find.index;
+    find.query = query;
+    find.ranges = collect(query);
+    if (!find.ranges.length && /\s/.test(query.trim())) {
+      // Library search matches every word; fall back to the longest one inside the page.
+      const word = query.trim().split(/\s+/).sort((a, b) => b.length - a.length)[0];
+      if (line) { find.query = word; find.ranges = collect(word); }
+    }
+    if (supportsHighlights) {
+      CSS.highlights.set('find', new Highlight(...find.ranges));
+    }
+    if (!find.ranges.length) { find.index = -1; paintCurrent(false); return report(); }
+    if (keep) find.index = Math.min(Math.max(previous, 0), find.ranges.length - 1);
+    else {
+      let from = 8;
+      if (line) {
+        const node = [...doc.children].reverse().find((n) => n._line && n._line <= line);
+        if (node) from = node.getBoundingClientRect().top - 2;
+      }
+      const i = find.ranges.findIndex((r) => r.getBoundingClientRect().top >= from);
+      find.index = i < 0 ? 0 : i;
+    }
+    paintCurrent(!keep);
+    return report();
+  }
+
+  function paintCurrent(scroll) {
+    if (!supportsHighlights) return;
+    const r = find.ranges[find.index];
+    // Delete before set: WebKit only repaints the old range when its highlight goes away.
+    CSS.highlights.delete('find-current');
+    if (!r) return;
+    const h = new Highlight(r); h.priority = 2;
+    CSS.highlights.set('find-current', h);
+    if (!scroll) return;
+    const holder = r.startContainer.parentElement;
+    for (let d = holder.closest('details:not([open])'); d; d = d.parentElement?.closest('details:not([open])')) d.open = true;
+    const box = r.getBoundingClientRect();
+    if (box.top < 60 || box.bottom > innerHeight - 60) scrollTo({ top: box.top + scrollY - innerHeight * 0.36, behavior: 'instant' });
+  }
+
+  function report() {
+    const out = { total: find.ranges.length, index: find.index + 1 };
+    native('find', out);
+    return out;
+  }
+  function findStep(dir) {
+    if (!find.ranges.length) return report();
+    find.index = (find.index + dir + find.ranges.length) % find.ranges.length;
+    paintCurrent(true);
+    return report();
+  }
+  function clearFind(tell = true) {
+    find.query = ''; find.ranges = []; find.index = -1;
+    if (supportsHighlights) { CSS.highlights.delete('find'); CSS.highlights.delete('find-current'); }
+    if (tell) report();
+  }
+
+  // ───────────────────────────── Links, copy, popovers ─────────────────────────────
+
+  document.addEventListener('click', (e) => {
+    const copy = e.target.closest('button.copy');
+    if (copy) {
+      const code = copy.closest('figure').querySelector('pre > code');
+      native('copy', { text: code.textContent.replace(/\n$/, '') });
+      copy.classList.add('done');
+      setTimeout(() => copy.classList.remove('done'), 1400);
+      return;
+    }
+    const a = e.target.closest('a');
+    if (a) {
+      e.preventDefault();
+      hidePop();
+      const newWindow = e.metaKey;
+      if (a.dataset.wiki) {
+        const [name, hash] = a.dataset.wiki.split('#');
+        if (!name) jump(hash || ''); else native('link', { wiki: name, hash: hash || '', dir: current.dir, newWindow });
+        return;
+      }
+      const href = a.getAttribute('href') || '';
+      if (href.startsWith('#')) { jump(href); return; }
+      if (href) native('link', { href, dir: current.dir, newWindow });
+      return;
+    }
+    const img = e.target.closest('#doc img, #doc .mmd');
+    if (img && !getSelection().toString()) openZoom(img);
+  });
+  document.addEventListener('auxclick', (e) => { if (e.target.closest('a')) e.preventDefault(); });
+  document.addEventListener('dragstart', (e) => { if (e.target.closest?.('a, img')) e.preventDefault(); });
+
+  document.addEventListener('error', (e) => {
+    const el = e.target;
+    if (el.tagName !== 'IMG' || !el.closest('#doc')) return;
+    const span = document.createElement('span');
+    span.className = 'broken';
+    span.textContent = (el.alt ? el.alt + ' · ' : '') + '图片不存在';
+    span.title = el.dataset.path || el.dataset.remote || '';
+    el.replaceWith(span);
+  }, true);
+
+  let hoverTimer = 0;
+  document.addEventListener('mouseover', (e) => {
+    const fn = e.target.closest('.fn-ref a');
+    const a = e.target.closest('a');
+    clearTimeout(hoverTimer);
+    if (fn) { hoverTimer = setTimeout(() => showNote(fn), 120); return; }
+    if (!e.target.closest('#pop')) hoverTimer = setTimeout(hidePop, 160);
+    const label = a && !a.closest('#outline')
+      ? (a.dataset.wiki ? a.dataset.wiki + (a.classList.contains('missing') ? ' — 没有找到这篇笔记' : '') : a.getAttribute('href') || '')
+      : '';
+    const hint = label.startsWith('#') ? '' : decodeURIComponentSafe(label);
+    if (hint) status.textContent = hint;   // keeps its words while it fades out
+    status.classList.toggle('on', !!hint);
+  });
+  document.addEventListener('mouseleave', () => { status.classList.remove('on'); });
+
+  function showNote(ref) {
+    const note = doc.querySelector(`#fn-${ref.dataset.fn}`);
+    if (!note) return;
+    pop.replaceChildren(...[...note.cloneNode(true).childNodes]);
+    pop.querySelectorAll('.fn-back').forEach((n) => n.remove());
+    pop.classList.add('on');
+    const r = ref.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+    const left = Math.min(Math.max(16, r.left + r.width / 2 - w / 2), innerWidth - w - 16);
+    const above = r.top - h - 10 > 8;
+    pop.style.transform = `translate(${left}px, ${above ? r.top - h - 10 : r.bottom + 10}px)`;
+  }
+  function hidePop() { pop.classList.remove('on'); }
+
+  // ───────────────────────────── Zoom ─────────────────────────────
+
+  const view = { x: 0, y: 0, k: 1, fit: 1 };
+  let stage = null;
+  function openZoom(source) {
+    stage = source.cloneNode(true);
+    stage.className = 'stage' + (source.matches('.mmd') ? ' sheet mmd' : '');
+    stage.removeAttribute('loading'); stage.removeAttribute('width'); stage.removeAttribute('height');
+    const box = source.getBoundingClientRect();
+    const nw = source.naturalWidth || box.width, nh = source.naturalHeight || box.height;
+    const vector = source.matches('.mmd') || /\.svg/i.test(source.dataset?.path || '');
+    const k = Math.min((innerWidth - 96) / nw, (innerHeight - 96) / nh, vector ? 3 : 1);
+    stage.style.width = nw + 'px'; stage.style.height = nh + 'px';
+    const svg = stage.querySelector?.('svg');
+    if (svg) { svg.style.maxWidth = 'none'; svg.setAttribute('width', '100%'); svg.setAttribute('height', '100%'); }
+    Object.assign(view, { k, fit: k, x: (innerWidth - nw * k) / 2, y: (innerHeight - nh * k) / 2 });
+    zoom.replaceChildren(stage);
+    place(false);
+    zoom.classList.add('on');
+    native('zoom', { on: true });
+  }
+  function place(animated) {
+    if (!stage) return;
+    stage.style.transition = animated ? 'transform .22s cubic-bezier(.2,.8,.2,1)' : 'none';
+    stage.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.k})`;
+  }
+  function scaleAt(cx, cy, k, animated) {
+    k = Math.min(Math.max(k, view.fit * 0.5), 12);
+    view.x = cx - (cx - view.x) * (k / view.k);
+    view.y = cy - (cy - view.y) * (k / view.k);
+    view.k = k;
+    place(animated);
+  }
+  function closeZoom() {
+    if (!stage) return false;
+    zoom.classList.remove('on');
+    stage = null;
+    native('zoom', { on: false });
+    return true;
+  }
+  let drag = null, moved = false;
+  zoom.addEventListener('pointerdown', (e) => { drag = { x: e.clientX - view.x, y: e.clientY - view.y, sx: e.clientX, sy: e.clientY }; moved = false; zoom.setPointerCapture(e.pointerId); });
+  zoom.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 3) moved = true;
+    if (moved) { view.x = e.clientX - drag.x; view.y = e.clientY - drag.y; place(false); }
+  });
+  zoom.addEventListener('pointerup', () => { drag = null; if (!moved) closeZoom(); });
+  zoom.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) scaleAt(e.clientX, e.clientY, view.k * Math.exp(-e.deltaY / 180));
+    else { view.x -= e.deltaX; view.y -= e.deltaY; place(false); }
+  }, { passive: false });
+  let pinch = 1;
+  zoom.addEventListener('gesturestart', (e) => { e.preventDefault(); pinch = view.k; });
+  zoom.addEventListener('gesturechange', (e) => { e.preventDefault(); scaleAt(e.clientX, e.clientY, pinch * e.scale); });
+  addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (closeZoom()) { e.preventDefault(); return; }
+      hidePop();
+      native('escape');
+    } else if (stage && (e.key === '=' || e.key === '+')) scaleAt(innerWidth / 2, innerHeight / 2, view.k * 1.3, true);
+    else if (stage && e.key === '-') scaleAt(innerWidth / 2, innerHeight / 2, view.k / 1.3, true);
+  });
+
+  // ───────────────────────────── Appearance ─────────────────────────────
+
+  function setStyle({ theme, dark, vars, serif, outline: mode }) {
+    keepAnchor(() => {
+      if (serif != null) root.classList.toggle('serif', serif);
+      if (vars) for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
+      if (dark != null) root.classList.toggle('dark', dark);
+      if (theme) root.dataset.theme = theme;
+      if (mode) root.dataset.outline = mode;
+      layout();
+    });
+    doc.querySelectorAll('figure.mermaid').forEach((f) => { if (f._theme && f._theme !== root.dataset.theme) drawMermaid(f, renderToken); });
+  }
+
+  function scrollPage(dir) {
+    scrollBy({ top: dir * (innerHeight - 90), behavior: 'smooth' });
+    const max = document.documentElement.scrollHeight - innerHeight;
+    return dir > 0 ? scrollY < max - 4 : scrollY > 4;
+  }
+
+  function clear() {
+    renderToken++; current = null; shown = null; headings = []; marks = [];
+    doc.replaceChildren(); head.replaceChildren(); outline.classList.add('none');
+  }
+
+  window.folio = { load, update, setStyle, find: runFind, findStep, clearFind, jump, scrollPage, closeZoom, clear };
+
+  // Warm the libraries most documents need, after the first paint.
+  const idle = window.requestIdleCallback || ((f) => setTimeout(f, 200));
+  idle(() => { need.highlight(); });
+  native('ready');
+})();
