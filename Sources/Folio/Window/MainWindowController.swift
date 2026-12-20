@@ -67,37 +67,48 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
         window.toolbar = toolbar
         window.toolbarStyle = .unified
         listItem.publisher(for: \.isCollapsed).sink { [weak self] hidden in
-            self?.window?.toolbar?.items.first { $0.itemIdentifier == ID.filter }?.isHidden = hidden
+            let items = self?.window?.toolbar?.items ?? []
+            for i in items where [ID.filter, ID.listSeparator].contains(i.itemIdentifier) { i.isHidden = hidden }
+            items.first { $0.itemIdentifier == .flexibleSpace }?.isHidden = hidden  // what follows moves up to the sidebar
         }.store(in: &bag)
-        // Choosing a shelf only makes sense with the list in view (a folder dropped in focus mode, for example).
-        model.$collection.dropFirst().sink { [weak self] _ in if let self, self.isFocusMode { self.toggleFocusMode() } }.store(in: &bag)
+        // 今日 and shelves with a single document have no list.
+        listItem.isCollapsed = true
+        Publishers.CombineLatest(model.$collection, model.$snapshot).map { [model] _ in model }.receive(on: DispatchQueue.main)
+            .map(\.needsList).removeDuplicates().sink { [weak self] wanted in
+                guard let self, self.listItem.isCollapsed == wanted, !(wanted && self.focused) else { return }
+                self.listItem.isCollapsed = !wanted
+            }.store(in: &bag)
+        // Choosing a shelf only makes sense with the panes in view (a folder dropped in focus mode, for example).
+        model.$collection.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in if let self, self.focused { self.toggleFocusMode() } }.store(in: &bag)
 
         model.$theme.sink { [weak window] t in
             window?.appearance = NSAppearance(named: t.isDark ? .darkAqua : .aqua)
             window?.backgroundColor = Theme.color(t.bg)
         }.store(in: &bag)
-        model.$current.sink { [weak window] d in
-            window?.title = d?.title ?? "Folio"
+        Publishers.CombineLatest(model.$current, model.$isHome).sink { [weak window] d, home in
+            window?.title = home ? "今日" : d?.title ?? "Folio"
             window?.representedURL = nil
         }.store(in: &bag)
-        Publishers.CombineLatest3(model.$current, model.$favorites, model.$canGoBack).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshToolbar() }.store(in: &bag)
+        Publishers.CombineLatest4(model.$current, model.$favorites, model.$canGoBack, model.$isHome).receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshToolbar() }.store(in: &bag)
     }
     required init?(coder: NSCoder) { fatalError() }
 
     // MARK: Focus mode
 
+    private var focused = false
+    /// Hiding the sidebar where there is no list amounts to the same thing.
     var isFocusMode: Bool { sidebarItem.isCollapsed && listItem.isCollapsed }
     func toggleFocusMode() {
-        let on = !isFocusMode
+        let on = !isFocusMode, hideList = on || !model.needsList
+        focused = on
         NSAnimationContext.runAnimationGroup { c in
             c.duration = 0.22
             c.allowsImplicitAnimation = true
             sidebarItem.animator().isCollapsed = on
-            listItem.animator().isCollapsed = on
+            listItem.animator().isCollapsed = hideList
         }
         if on { window?.makeFirstResponder(model.reader.webView) }
     }
-    func setCollapsed(sidebar: Bool, list: Bool) { sidebarItem.isCollapsed = sidebar; listItem.isCollapsed = list }
 
     // MARK: Toolbar
 
@@ -161,7 +172,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
         default: return nil
         }
     }
-    private lazy var moreMenu = MenuBuilder { [model] in model.current.map { DocActions.menu(for: $0, includeState: false) } ?? [] }
+    private lazy var moreMenu = MenuBuilder { [model] in model.reading.map { DocActions.menu(for: $0, includeState: false) } ?? [] }
 
     private func refreshToolbar() {
         if let g = window?.toolbar?.items.first(where: { $0.itemIdentifier == ID.nav }) as? NSToolbarItemGroup {
@@ -169,14 +180,15 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
             g.subitems[0].isEnabled = model.canGoBack
             g.subitems[1].isEnabled = model.canGoForward
         }
-        let on = model.current.map { model.favorites.contains($0.path) } ?? false
+        for i in window?.toolbar?.items ?? [] where [ID.star, ID.more].contains(i.itemIdentifier) { i.isHidden = model.reading == nil }
+        let on = model.reading.map { model.favorites.contains($0.path) } ?? false
         starItem?.image = NSImage(systemSymbolName: on ? "star.fill" : "star", accessibilityDescription: "收藏")
         starItem?.toolTip = on ? "取消收藏（⌘D）" : "收藏（⌘D）"
     }
 
     @objc private func navigate(_ g: NSToolbarItemGroup) { model.go(g.selectedIndex == 0 ? -1 : 1) }
     @objc private func quickOpen() { QuickOpenPanel.shared.toggle(over: window) }
-    @objc private func toggleStar() { if let d = model.current { model.toggleFavorite(d.path) } }
+    @objc private func toggleStar() { if let d = model.reading { model.toggleFavorite(d.path) } }
     @objc private func showAppearance(_ sender: NSToolbarItem) {
         if appearancePopover.isShown { appearancePopover.performClose(nil) } else { appearancePopover.show(relativeTo: sender) }
     }
@@ -230,7 +242,7 @@ final class MenuBuilder: NSObject, NSMenuDelegate {
 struct BreadcrumbView: View {
     @ObservedObject var model: AppModel
     var body: some View {
-        if let d = model.current {
+        if let d = model.reading {
             Button { DocActions.reveal(d) } label: {
                 HStack(spacing: 5) {
                     ForEach(Array(parts(d).enumerated()), id: \.offset) { i, p in
@@ -250,7 +262,7 @@ struct BreadcrumbView: View {
     private func parts(_ d: Doc) -> [String] {
         if d.path == AppModel.guide { return ["使用说明"] }
         var out: [String] = []
-        if let p = d.project { out.append(p) }
+        if let p = model.projectTitle(d) { out.append(p) }
         if let pp = d.projectPath, d.directory.hasPrefix(pp + "/") {
             let mid = d.directory.dropFirst(pp.count + 1).split(separator: "/").map(String.init)
             out += mid.count > 2 ? ["…", mid.last!] : mid

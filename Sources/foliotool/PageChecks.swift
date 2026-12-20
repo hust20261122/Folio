@@ -1,0 +1,162 @@
+import AppKit
+import WebKit
+import FolioCore
+import FolioReader
+
+/// Checks of the page itself, in a real web view off the screen. The main question: a long document, which arrives
+/// in pieces and is kept in sections, has to look and behave exactly like the same document set in one go.
+enum PageChecks {
+    static func run() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        MainActor.assumeIsolated {
+            let reader = WebReader()
+            let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 920, height: 1000), styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = reader.webView
+            // Off the screen a page is slowed down to one timer a second; not here.
+            let awake = NSSelectorFromString("_setWindowOcclusionDetectionEnabled:")
+            if let f = class_getMethodImplementation(object_getClass(reader.webView), awake), reader.webView.responds(to: awake) {
+                unsafeBitCast(f, to: (@convention(c) (AnyObject, Selector, Bool) -> Void).self)(reader.webView, awake, false)
+            }
+            window.orderBack(nil)
+            Task { @MainActor in
+                var failed = 0, count = 0
+                let only = args.count > 1 ? args[1] : nil
+                func script(_ name: String, _ js: String) async {
+                    do {
+                        let all = try await reader.webView.callAsyncJavaScript(PageChecks.tools + js + "\nreturn JSON.stringify(out);", arguments: [:], in: nil, contentWorld: .page) as? String ?? "[]"
+                        for r in try JSONSerialization.jsonObject(with: Data(all.utf8)) as? [[Any]] ?? [] {
+                            count += 1
+                            if r[0] as? Bool != true { failed += 1; print("✗ \(name): \(r[1])  \(r[2])") }
+                        }
+                    } catch { count += 1; failed += 1; print("✗ \(name): \(error)") }
+                }
+                for (i, t) in Theme.all.enumerated() where only == nil || only == "layout" || i == 0 {
+                    reader.setStyle(theme: t, type: Typography(), outline: true)
+                    // The first call waits until the page is there.
+                    while (try? await reader.webView.evaluateJavaScript("!!window.folio && document.documentElement.dataset.theme == '\(t.id)'") as? Bool) != true { try? await Task.sleep(for: .milliseconds(20)) }
+                    window.setContentSize(NSSize(width: i % 2 == 0 ? 920 : 1440, height: 1000))
+                    if only == nil || only == "layout" { await script(t.name, layout) }
+                }
+                for (name, js) in [("places", places), ("find", finding), ("update", updates), ("speed", speed)] where only == nil || only == name { await script(name, js) }
+                print(failed == 0 ? "✓ \(count) page checks passed" : "\(failed) of \(count) page checks failed")
+                exit(failed == 0 ? 0 : 1)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 50) { fail("timed out") }
+        app.run()
+    }
+
+    private static let tools = #"""
+    const out = [], ok = (c, what, detail = '') => out.push([!!c, what, String(detail)]);
+    const doc = document.getElementById('doc'), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const P = (source, more = {}) => ({ path: '/t/' + Math.random() + '.md', dir: '/t', title: 't', source, byline: {}, breaks: false, version: 0, ...more });
+    const blocks = () => [...doc.children].flatMap((n) => n.matches('.part') ? [...n.children] : [n]);
+    const boxes = () => blocks().map((n) => { const r = n.getBoundingClientRect(); return [n.tagName, Math.round((r.top + scrollY) * 4) / 4, Math.round(r.height * 4) / 4].join(' '); });
+    const differ = (a, b) => { const i = a.findIndex((x, k) => x !== b[k]); return a.length !== b.length ? `${a.length} / ${b.length} blocks` : i < 0 ? '' : `#${i}: ${a[i]} / ${b[i]}`; };
+    async function flat(p) { const l = folio.limits.long; folio.limits.long = Infinity; try { return await folio.load(p); } finally { folio.limits.long = l; } }
+    // Every kind of neighbour, in an order that is mixed but always the same.
+    let seed = 11; const pick = (n) => (seed = (seed * 48271) % 2147483647) % n;
+    const kinds = [
+      (i) => `## 第 ${i} 节`, (i) => `### 小节 ${i}`, (i) => `## 连着的标题 ${i}\n\n### 下一级 ${i}`, (i) => `---\n\n## 线后 ${i}`,
+      (i) => `一段中文 **加粗** 与 \`code\` ${i}，with some English words so that it runs over more than one line of the page, 再加一点中文。`, (i) => `短句 ${i}。`, (i) => `- 一 ${i}\n- 二\n  - 三`, (i) => `1. 甲 ${i}\n2. 乙`,
+      (i) => `> 引用 ${i}`, (i) => `> [!NOTE]\n> 提示 ${i}`, (i) => '```bash\nls ' + i + '\n```\n\n```bash\ncd ' + i + '\n```', (i) => '```swift\nlet a = ' + i + '\nlet b = "x"\nprint(a, b)\n```',
+      (i) => '```\n┌────┐\n│ 图 ' + (i % 10) + '│\n└────┘\n```', (i) => `| 列 | 数 |\n|---|---|\n| ${i} | 12% |\n| b | 3% |`, (i) => `$$\nx_{${i}} = \\frac{1}{2}\n$$`, (i) => `行内 $a^2+${i}$ 公式。`, (i) => `<details><summary>折叠 ${i}</summary>\n\n里面\n\n</details>`,
+    ];
+    const long = (n, title = '# 标题\n\n这是一段作为导语的开头，长度刚好够用来当导语。') => { seed = 11; const s = [title]; for (let i = 0; i < n; i++) s.push(kinds[pick(kinds.length)](i)); return s.join('\n\n'); };
+    """#
+
+    private static let layout = #"""
+    for (const [name, source] of [['with a lead', long(520)], ['with properties', '---\nauthor: a\nstatus: 草稿\n---\n\n' + long(430)], ['without a title', long(430, '## 开头就是二级标题\n\n正文。')]]) {
+      await flat(P(source)); const one = boxes();
+      await folio.load(P(source)); const two = boxes();
+      ok(doc.querySelectorAll('.part').length > 4, name + ': kept in sections', doc.children.length);
+      ok(!differ(one, two), name + ': same layout as in one piece', differ(one, two));
+    }
+    """#
+
+    private static let places = #"""
+    const source = long(900) + '\n\n## 最后一节 终点\n\n' + '结尾的段落。\n\n'.repeat(60);
+    const id = (await folio.load(P(source)), [...doc.querySelectorAll('h2')].at(-1).id), top = (n) => Math.round(n.getBoundingClientRect().top);
+    await folio.load(P(source, { hash: id }));
+    ok(Math.abs(top(document.getElementById(id)) - 28) < 3, 'opens at a heading far down', top(document.getElementById(id)));
+    await folio.load(P(source, { scroll: { i: 700, dy: -12 } }));
+    ok(Math.abs(top(blocks()[700]) + 12) < 2, 'comes back to where one was', top(blocks()[700]));
+    const line = source.slice(0, source.indexOf('## 最后一节')).split('\n').length;
+    await folio.load(P(source, { line }));
+    ok(Math.abs(top(document.getElementById(id)) - 28) < 3, 'opens at a line', top(document.getElementById(id)));
+
+    const early = folio.load(P(source));
+    while (!doc.childElementCount || document.getElementById(id)) await sleep(0);
+    ok(folio.jump(id) === false, 'the heading is not there yet');
+    await early; await sleep(900);
+    ok(Math.abs(top(document.getElementById(id)) - 28) < 40, 'a jump asked for too early is made up for', top(document.getElementById(id)));
+    const on = document.querySelectorAll('#outline .scroll a.on');
+    ok(on.length === 1 && on[0].getAttribute('href') === '#' + id, 'the outline follows', on.length + ' ' + on[0]?.textContent);
+
+    scrollTo(0, document.documentElement.scrollHeight / 2); await sleep(400);
+    const seen = [...doc.querySelectorAll('figure.code[data-lang="swift"]')].filter((f) => { const r = f.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; });
+    ok(seen.every((f) => f.querySelector('.hljs-keyword')), 'code in view is coloured', seen.length);
+    const before = boxes(); for (let y = 0; y < document.documentElement.scrollHeight; y += 900) { scrollTo(0, y); await sleep(8); }
+    await sleep(200); ok(!differ(before, boxes()), 'nothing moves while scrolling', differ(before, boxes()));
+    """#
+
+    private static let finding = #"""
+    const source = long(900) + '\n\n藏在最后的 **绝无** 仅有。';
+    await flat(P(source)); const want = folio.find('中文').total;
+    await folio.load(P(source)); const got = folio.find('中文').total;
+    ok(want > 20 && want === got, 'as many hits in sections', want + ' / ' + got);
+    await folio.load(P(source, { query: '绝无仅有' }));
+    ok(folio.find('绝无仅有').total === 0, 'the space counts');
+    await folio.load(P(source, { query: '最后的' }));
+    const r = blocks().at(-1).getBoundingClientRect();
+    ok(r.top >= 0 && r.bottom <= innerHeight, 'a hit at the very end is shown', Math.round(r.top));
+    const loading = folio.load(P(source)); while (!doc.childElementCount) await sleep(0);
+    folio.find('中文'); await loading;
+    ok(folio.findStep(0).total === want, 'a search begun too early is completed', folio.findStep(0).total);
+    folio.clearFind();
+    """#
+
+    private static let updates = #"""
+    const source = long(700), p = P(source), changed = source.replace('## 第', '新插入的一段。\n\n又一段。\n\n## 第') + '\n\n追加的一段。\n\n## 追加的标题\n\n```bash\nls\n```';
+    for (const [name, set] of [['in one piece', flat], ['in sections', folio.load]]) {
+      await set(p);
+      scrollTo(0, blocks()[400].getBoundingClientRect().top + scrollY - 100); await sleep(50);
+      const held = blocks()[400], y = held.getBoundingClientRect().top;
+      await folio.update({ ...p, source: changed }); await sleep(250);
+      ok(held.isConnected && Math.abs(held.getBoundingClientRect().top - y) < 2, name + ': the text stays where it is being read', held.getBoundingClientRect().top - y);
+    }
+    const patched = boxes(), texts = blocks().map((n) => n.textContent).join('|');
+    await flat(P(changed)); ok(!differ(patched, boxes()), 'patched equals set anew', differ(patched, boxes()));
+    ok(texts === blocks().map((n) => n.textContent).join('|'), 'same text');
+
+    // Blocks moved about, dropped and repeated, against the same text set anew.
+    const part = long(460).split('\n\n'), mixed = [...part.slice(0, 40), ...part.slice(80, 120), ...part.slice(40, 70), '新的一段。', ...part.slice(120), ...part.slice(5, 9)].join('\n\n');
+    const q = P(part.join('\n\n')); await folio.load(q); await folio.update({ ...q, source: mixed }); const shuffled = boxes();
+    await flat(P(mixed)); ok(!differ(shuffled, boxes()), 'moved blocks end up in order', differ(shuffled, boxes()));
+
+    const first = folio.load(p), a = folio.update({ ...p, source: source + '\n\n甲' }), b = folio.update({ ...p, source: source + '\n\n甲\n\n乙' });
+    await Promise.all([first, a, b]);
+    ok(blocks().at(-1).textContent === '乙' && blocks().at(-2).textContent === '甲', 'a change during loading waits for its turn', blocks().at(-1).textContent);
+
+    await folio.load(p); scrollTo(0, blocks()[300].getBoundingClientRect().top + scrollY);
+    await folio.update({ ...p, source: long(900, '# 全部重写\n\n完全不同的开头，也够长，可以当作导语来用。').replace(/ (\d+)/g, ' 9$1') });
+    ok(/全部重写/.test(doc.textContent) && scrollY > 1000, 'rewritten as a whole, the place is kept', scrollY);
+
+    const other = P('# 另一篇\n\n正文。'), slow = folio.load(P(source)); while (!doc.childElementCount) await sleep(0);
+    await folio.load(other); await slow; await sleep(60);
+    ok(blocks().length === 2, 'another document replaces one that is still loading', blocks().length);
+
+    await folio.load(P('# 图\n\n<img src="没有.png">\n\n之后。')); await sleep(300);
+    ok(doc.querySelector('.broken'), 'a missing picture says so');
+    scrollTo(0, 0); await folio.update({ ...P(''), path: 'x' }); ok(!doc.textContent.trim(), 'an empty document');
+    """#
+
+    private static let speed = #"""
+    const code = (n) => '# 很多代码\n\n' + Array.from({ length: n }, (_, i) => `## 第 ${i} 节\n\n说明文字 ${i}。\n\n- 列表\n\n\`\`\`bash\nls -la ${i}\n\`\`\``).join('\n\n');
+    await folio.load(P(code(20)));
+    const time = async (n) => { const t = performance.now(); await folio.load(P(code(n))); void doc.offsetHeight; return performance.now() - t; };
+    await time(200); const small = await time(90), large = await time(900);
+    ok(large < Math.max(small * 30, 900), 'ten times the code takes about ten times as long', `${Math.round(small)} → ${Math.round(large)} ms`);
+    """#
+}

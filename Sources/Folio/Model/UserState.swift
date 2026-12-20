@@ -31,7 +31,8 @@ struct UserState: Codable {
     var expanded: Set<String> = []
     var firstLaunch = Date()
     var lastDocument: String?
-    var collection: Shelf = .all
+    /// The colour of each project (index into `Tint.all`).
+    var tints: [String: Int] = [:]
     var sort: SortOrder = .modified
 
     init() {}
@@ -42,7 +43,7 @@ struct UserState: Codable {
         prefs = get(.prefs, Preferences()); roots = get(.roots, []); hiddenAgents = get(.hiddenAgents, []); tags = get(.tags, [:])
         ignored = get(.ignored, []); favorites = get(.favorites, []); opened = get(.opened, [:]); seen = get(.seen, [:]); positions = get(.positions, [:])
         expanded = get(.expanded, []); firstLaunch = get(.firstLaunch, Date()); lastDocument = get(.lastDocument, nil)
-        collection = get(.collection, .all); sort = get(.sort, .modified)
+        tints = get(.tints, [:]); sort = get(.sort, .modified)
     }
 }
 
@@ -50,11 +51,12 @@ enum SortOrder: String, Codable, CaseIterable { case modified, created, title
     var name: String { switch self { case .modified: "修改时间"; case .created: "创建时间"; case .title: "标题" } }
 }
 
-/// What the list pane shows.
-enum Shelf: Hashable, Codable {
-    case all, unread, recent, favorites
+/// What the list pane shows. 今日 has a page of its own instead of a list.
+enum Shelf: Hashable {
+    case today, all, unread, recent, favorites
     case agent(String)
-    case project(agent: String, path: String)
+    /// A project, or only the part of it that one agent wrote.
+    case project(path: String, agent: String?)
     case folder(String)
 }
 

@@ -20,18 +20,23 @@
   --font-ui: -apple-system, "PingFang SC", sans-serif;
   --font-body: -apple-system, "PingFang SC", sans-serif;
   --font-text: var(--font-body);
+  --font-head: var(--font-body);
+  --font-title: var(--font-head);
   --font-code: ui-monospace, "SF Mono", Menlo, "PingFang SC", monospace;
   --col: min(var(--measure), 100vw - 2 * var(--gutter));
   --wide: min(100vw - 2 * var(--gutter), var(--measure) + 280px);
   color-scheme: light;
 }
 :root.dark { color-scheme: dark; }
-:root.zh { --font-text: "Folio Han Sans Punct", var(--font-body); }
+:root.zh { --font-text: "Folio Han Sans Punct", var(--font-body); --font-title: "Folio Han Sans Punct", var(--font-head); }
 :root.zh.serif { --font-text: "Folio Han Serif Punct", var(--font-body); }
+:root.zh.serif-head { --font-title: "Folio Han Serif Punct", var(--font-head); }
 :root.pin-outline { --wide: max(var(--col), 100vw - 500px); }
+:root.beside { --col: min(var(--measure), 100vw - 278px); --wide: var(--col); }
 
 * { box-sizing: border-box; }
-html { background: var(--bg); -webkit-text-size-adjust: 100%; }
+/* reader.js holds the reading position itself; WebKit doing the same on top would correct it twice. */
+html { background: var(--bg); -webkit-text-size-adjust: 100%; overflow-anchor: none; }
 body {
   margin: 0; background: var(--bg); color: var(--text);
   font: var(--fs)/var(--lh) var(--font-text);
@@ -48,7 +53,8 @@ body::before {
 ::highlight(find) { background-color: var(--mark); }
 ::highlight(find-current) { background-color: var(--accent); color: var(--bg); }
 
-#page { width: var(--col); margin: 0 auto; padding: 40px 0 38vh; }
+#page { width: var(--col); margin: 0 auto; padding: 44px 0 26vh; }
+.beside #page { margin-left: max(48px, (100vw - var(--col) - 230px) / 2); }
 #page.enter { animation: enter .16s ease-out; }
 @keyframes enter { from { opacity: 0; } }
 #page.empty #doc::before { content: "这个文件是空的"; color: var(--text-3); }
@@ -60,6 +66,7 @@ body::before {
   font: 12.5px/1.5 var(--font-ui); color: var(--text-3); font-variant-numeric: tabular-nums;
 }
 .byline > * + *::before { content: "·"; margin: 0 7px; opacity: .7; }
+.byline .kind { color: var(--accent); font-weight: 600; }
 .byline .agent { color: var(--text-2); font-weight: 500; }
 .byline .agent i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--c); margin-right: 7px; vertical-align: 1px; }
 
@@ -72,28 +79,74 @@ body::before {
 .props dd { margin: 0; color: var(--text-2); min-width: 0; }
 .props dd.raw { white-space: pre-wrap; font: 12px/1.6 var(--font-code); }
 .props b { display: inline-block; font-weight: 450; padding: 0 8px; margin: 0 5px 3px 0; border-radius: 6px; background: var(--surface); color: var(--text-2); }
-#head:has(.props) + #doc > h1:first-child { margin-top: 0; }
+#head:has(.props) + #doc > h1:first-child, #head:has(.props) + #doc > .part:first-child > h1:first-child { margin-top: 0; }
+/* A few short facts stay on one quiet line. */
+.props.brief { display: flex; flex-wrap: wrap; gap: 4px 20px; border: 0; padding: 0; margin: -8px 0 26px; font-size: 12.5px; }
+.props.brief > div { display: flex; gap: 8px; align-items: baseline; }
+.props.brief b { margin-bottom: 0; padding: 0 7px; font-size: 12px; }
+.props.brief div:last-child b:last-child { margin-right: 0; }
 
 /* ───────────── Flow ───────────── */
 
-#doc > :first-child, #doc > div:first-child > :first-child { margin-top: 0; }
+/* Long documents keep their blocks in .part sections (see reader.js), so "a block of the document" is a child of either. */
+#doc > :first-child, #doc > .part:first-child > :first-child, #doc > div:first-child > :first-child { margin-top: 0; }
 p, ul, ol, dl, blockquote, figure, .table, .math-block, .callout, details { margin: 0 0 1.1em; }
 :root:not(.zh) p { text-wrap: pretty; }
 
+.lead { font-size: 1.13em; line-height: 1.72; color: var(--text-2); margin-bottom: 1.5em; }
+.lead strong { color: var(--text); }
+
 h1, h2, h3, h4, h5, h6 {
-  color: var(--text); font-weight: 650; line-height: 1.35;
+  font-family: var(--font-title); color: var(--text); font-weight: 650; line-height: 1.35;
   margin: 2em 0 .7em; text-wrap: balance; scroll-margin-top: 28px;
 }
 :root:not(.zh) :is(h1, h2, h3) { letter-spacing: -.014em; }
-h1 { font-size: 2em; line-height: 1.25; font-weight: 700; margin: 1.6em 0 .8em; }
-.inline-title, #doc > h1:first-child { margin: 0 0 .85em; }
+h1 { font-size: 2.15em; line-height: 1.25; font-weight: 700; margin: 1.6em 0 .8em; }
+.inline-title, :is(#doc, .part:first-child) > h1:first-child { margin: 0 0 .7em; }
+.led :is(#doc, .part:first-child) > h1:first-child { margin-bottom: .5em; }
 h2 { font-size: 1.46em; margin-top: 2.1em; }
 h3 { font-size: 1.2em; margin-top: 1.8em; }
 h4 { font-size: 1.04em; margin-top: 1.6em; }
 h5, h6 { font-size: .92em; color: var(--text-2); }
 :is(h1, h2, h3, h4) + :is(h2, h3, h4, h5) { margin-top: .9em; }
 h1 code, h2 code, h3 code, h4 code { font-size: .86em; }
-:root.serif :is(h1, h2, h3, h4) { font-weight: 700; }
+:root.serif-head :is(h1, h2, h3, h4) { font-weight: 700; letter-spacing: 0; }
+
+/* Each theme has a voice of its own. */
+
+/* 素白: Swiss. Tight, heavy, every section under its own line. */
+[data-theme="snow"] h1 { font-weight: 750; letter-spacing: -.012em; }
+[data-theme="snow"] :is(#doc, .part) > h2:not(:is(#doc, .part:first-child) > :first-child):not(h1 + h2):not(hr + h2) { margin-top: 2.2em; padding-top: 1.05em; border-top: 1px solid var(--line); }
+
+/* 宣纸: a book. Sections counted in cinnabar. */
+[data-theme="paper"] h1 { font-size: 2.3em; }
+[data-theme="paper"].zh #doc.counted { counter-reset: part; }
+[data-theme="paper"].zh #doc.counted > h2, [data-theme="paper"].zh #doc.counted > .part > h2 { counter-increment: part; }
+[data-theme="paper"].zh #doc.counted > h2::before, [data-theme="paper"].zh #doc.counted > .part > h2::before { content: counter(part, cjk-ideographic); color: var(--accent); margin-right: .62em; }
+
+/* 青瓷: still. Serif headings over a plain text, a short green stroke below. */
+[data-theme="celadon"] h1 { font-size: 2.25em; }
+[data-theme="celadon"] :is(#doc, .part) > h2::after { content: ""; display: block; width: 1.15em; height: 2px; margin-top: .42em; border-radius: 1px; background: var(--accent); }
+
+/* 玄墨: a workshop. Labels and counts in monospace. */
+[data-theme="ink"] .byline { font-family: var(--font-code); font-size: 12px; letter-spacing: -.01em; }
+[data-theme="ink"] #doc.counted { counter-reset: part; }
+[data-theme="ink"] #doc.counted > h2, [data-theme="ink"] #doc.counted > .part > h2 { counter-increment: part; }
+[data-theme="ink"] #doc.counted > h2::before, [data-theme="ink"] #doc.counted > .part > h2::before { content: counter(part, decimal-leading-zero); color: var(--accent); margin-right: .85em; font: 500 .62em/1 var(--font-code); vertical-align: .22em; }
+
+/* 暖夜: lamplight. Sections glow. */
+[data-theme="ember"] h1 { font-size: 2.3em; }
+[data-theme="ember"] :is(h2, h3) { color: color-mix(in srgb, var(--accent) 82%, var(--text)); }
+
+/* 深海: wide and weightless. */
+[data-theme="abyss"]:not(.serif-head) h1 { font-size: 2.5em; font-weight: 300; letter-spacing: 0; }
+[data-theme="abyss"]:not(.serif-head) h2 { font-size: 1.62em; font-weight: 350; letter-spacing: 0; }
+[data-theme="abyss"]:not(.serif-head) h3 { font-weight: 500; }
+[data-theme="abyss"] :is(#doc, .part) > h2 strong { font-weight: 500; }
+
+/* The bookish ones close the introduction with a stroke. */
+:is([data-theme="paper"], [data-theme="celadon"], [data-theme="ember"]) .lead::after { content: ""; display: block; width: 2em; height: 1.5px; margin: 1.35em 0 1.7em; background: var(--text); opacity: .75; }
+:is([data-theme="paper"], [data-theme="celadon"], [data-theme="ember"]) .lead + h2 { margin-top: 0; }
 
 a { color: var(--accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 32%, transparent); text-decoration-thickness: 1px; text-underline-offset: .22em; transition: text-decoration-color .15s; }
 a:hover { text-decoration-color: currentColor; }
@@ -105,8 +158,9 @@ del, s { color: var(--text-3); text-decoration-thickness: 1px; }
 .sq { margin-inline-end: -.5em; }
 /* Songti draws its quotes narrow: nothing to give up there. */
 :root.serif .sq.q, :root:not(.zh) .sq.q, [lang="en"] .sq.q { margin-inline-end: 0; }
-:root.serif.zh :is(h1, h2, h3, h4, strong, th) .sq.q { margin-inline-end: -.5em; }
+:root.serif.zh :is(strong, th) .sq.q, :root.serif-head.zh :is(h1, h2, h3, h4) .sq.q { margin-inline-end: -.5em; }
 :root.zh [lang="en"] { font-family: var(--font-body); }
+:root.zh :is(h1, h2, h3, h4, h5, h6)[lang="en"] { font-family: var(--font-head); }
 :root.zh em { font-style: normal; text-emphasis: filled dot color-mix(in srgb, var(--text) 55%, transparent); text-emphasis-position: under right; }
 :root.zh em:lang(en), :root.zh em :is(code, a) { text-emphasis: none; }
 sub, sup { font-size: .74em; line-height: 0; }
@@ -189,12 +243,14 @@ figure.code { position: relative; background: var(--surface); border-radius: 12p
 figure.code pre, figure.mermaid pre { margin: 0; padding: 15px 18px; overflow-x: auto; outline: none; font: calc(var(--fs) * .84)/1.62 var(--font-code); tab-size: 4; border-radius: 12px; }
 pre > code { font-size: inherit; font-family: inherit; }
 figure.code figcaption {
-  position: absolute; right: 8px; top: 8px; z-index: 1; display: flex; align-items: center; gap: 4px;
+  position: absolute; right: 8px; top: 8px; z-index: 1; display: grid; align-items: center; justify-items: end;
   font: 11px/1 var(--font-ui); color: var(--text-3); user-select: none; -webkit-user-select: none;
 }
-figure.code figcaption span { padding: 5px 6px; background: var(--surface); border-radius: 6px; transition: opacity .15s; }
+figure.code figcaption > * { grid-area: 1 / 1; }
+figure.code:not(.titled):hover figcaption span { opacity: 0; }
+figure.code figcaption span { padding: 5px 7px; background: var(--surface); border-radius: 6px; transition: opacity .15s; }
 figure.code figcaption span:empty, figure.code[data-lang="diff"]:not(.titled) figcaption span, figure.code.snug:not(.titled) figcaption span { display: none; }
-figure.code.titled figcaption { position: static; justify-content: space-between; padding: 9px 8px 0 18px; }
+figure.code.titled figcaption { position: static; display: flex; justify-content: space-between; padding: 9px 8px 0 18px; }
 figure.code.titled figcaption span { font: 12px/1.4 var(--font-code); color: var(--text-2); padding: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 figure.code.titled pre { padding-top: 9px; }
 button.copy { width: 26px; height: 24px; border: 0; border-radius: 6px; background: var(--surface); opacity: 0; transition: opacity .15s, background .15s; position: relative; }
@@ -209,11 +265,21 @@ button.copy.done::before {
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='%23000' stroke-width='1.700' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.800 7.400l2.900 2.900 5.500-6.300'/%3E%3C/svg%3E") center/contain no-repeat;
 }
 
+figure.cmd figcaption span { display: none; }
+figure.cmd figcaption { top: 0; height: calc(18px + var(--fs) * .84 * 1.62); }
+figure.cmd pre { padding-block: 9px; padding-right: 44px; }
+figure.cmd button.copy { align-self: center; }
+figure.cmd button.copy { opacity: .42; background: none; }
+figure.cmd.snug button.copy { opacity: 0; background: var(--surface); }
+figure.cmd:hover button.copy { opacity: 1; }
+figure.cmd.more { margin-bottom: 0; border-end-start-radius: 0; border-end-end-radius: 0; }
+figure.cmd + figure.cmd { border-start-start-radius: 0; border-start-end-radius: 0; box-shadow: 0 -1px 0 var(--line); }
+
 /* Box drawings: tight leading so vertical strokes connect, and a strict character grid. */
 figure.diagram pre { line-height: 1.17; width: max-content; min-width: 100%; max-width: 100%; }
 figure.diagram i { font-style: normal; display: inline-block; text-align: center; height: 1em; line-height: 1; white-space: pre; }
 figure.diagram .w2 { width: 2ch; } figure.diagram .w1 { width: 1ch; }
-#doc > figure.diagram { width: fit-content; min-width: 100%; max-width: var(--wide); margin-left: 50%; translate: -50% 0; }
+:is(#doc, .part) > figure.diagram { width: fit-content; min-width: 100%; max-width: var(--wide); margin-left: 50%; translate: -50% 0; }
 
 .hljs-comment, .hljs-quote { color: var(--syn-comment); font-style: italic; }
 .hljs-keyword, .hljs-selector-tag, .hljs-doctag, .hljs-template-tag, .hljs-name { color: var(--syn-keyword); }
@@ -231,10 +297,10 @@ figure.diagram .w2 { width: 2ch; } figure.diagram .w1 { width: 1ch; }
 /* ───────────── Tables ───────────── */
 
 .table { overflow-x: auto; overscroll-behavior-x: contain; }
-#doc > .table { margin-inline: calc((100% - var(--wide)) / 2); }
+:is(#doc, .part) > .table { margin-inline: calc((100% - var(--wide)) / 2); }
 table { border-collapse: collapse; font-size: .92em; line-height: 1.6; }
 .table > table { width: 100%; }
-#doc > .table > table { width: var(--col); margin: 0 auto; }
+:is(#doc, .part) > .table > table { width: var(--col); margin: 0 auto; }
 th, td { padding: .58em 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
 :is(th, td):first-child { padding-left: 0; } :is(th, td):last-child { padding-right: 0; }
 th { font-weight: 600; color: var(--text-2); font-size: .94em; border-bottom: 1.5px solid var(--rule); vertical-align: bottom; }
@@ -276,7 +342,7 @@ figure.mermaid.ready { animation: enter .3s; }
 .mmd svg { max-width: 100%; display: block; margin: 0 auto; }
 .mmd .node rect, .mmd rect.actor { rx: 8px; ry: 8px; }
 .mmd .edgeLabel rect { stroke: none; }
-#doc > figure.mermaid { margin-inline: calc((100% - var(--wide)) / 2); }
+:is(#doc, .part) > figure.mermaid { margin-inline: calc((100% - var(--wide)) / 2); }
 
 /* ───────────── Footnotes & popover ───────────── */
 
@@ -297,6 +363,21 @@ figure.mermaid.ready { animation: enter .3s; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0; transition: opacity .16s .12s;
 }
 #status.on { opacity: 1; }
+
+/* ───────────── After the last line ───────────── */
+
+#foot:not(:empty) { margin-top: 4.5em; border-top: 1px solid var(--line); }
+#foot .next {
+  display: flex; align-items: center; justify-content: space-between; gap: 24px; width: 100%; padding: 20px 2px; border: 0; background: none;
+  color: var(--text); text-align: left; font: inherit; cursor: default;
+}
+#foot small { display: block; font: 12px/1.6 var(--font-ui); color: var(--text-3); }
+#foot b { display: block; margin-top: 2px; font: 700 1.2em/1.45 var(--font-title); }
+[data-theme="abyss"]:not(.serif-head) #foot b { font-weight: 400; }
+#foot i { flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--surface); position: relative; transition: background .18s, translate .18s; }
+#foot i::before { content: ""; position: absolute; inset: 0; margin: auto; width: 8px; height: 8px; translate: -2px 0; border: solid var(--text-2); border-width: 1.5px 1.5px 0 0; rotate: 45deg; }
+#foot .next:hover i { background: var(--accent); translate: 4px 0; }
+#foot .next:hover i::before { border-color: var(--bg); }
 
 /* ───────────── Outline: a rail of ticks that opens into a contents list ───────────── */
 
@@ -325,9 +406,12 @@ figure.mermaid.ready { animation: enter .3s; }
 .pin-outline #outline .rail { display: none; }
 .pin-outline #outline .panel { right: 14px; top: 44px; translate: none; width: 212px; opacity: 1; pointer-events: auto; background: none; box-shadow: none; transition: none; }
 .pin-outline #outline .scroll { max-height: calc(100vh - 88px); padding: 0; }
-.pin-outline #outline a { color: var(--text-3); padding-block: 3.5px; }
+.beside #outline { width: 204px; }
+.beside #outline .panel { width: 190px; right: 8px; }
+.pin-outline #outline a { color: var(--text-3); padding-block: 4px; border-radius: 0; border-left: 1.5px solid var(--line); padding-left: 14px; }
+.pin-outline #outline .l1 { padding-left: 26px; } .pin-outline #outline .l2 { padding-left: 38px; }
 .pin-outline #outline a:hover { color: var(--text); background: none; }
-.pin-outline #outline a.on { color: var(--text); }
+.pin-outline #outline a.on { color: var(--text); border-left-color: var(--accent); font-weight: 550; }
 .toc-inline { border-left: 1px solid var(--line); padding-left: 6px; font-size: .95em; }
 .toc-inline .l1 { padding-left: 26px; } .toc-inline .l2 { padding-left: 44px; }
 

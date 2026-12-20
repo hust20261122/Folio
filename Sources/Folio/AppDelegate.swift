@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pendingFiles = []
         if !files.isEmpty { openFiles(files) }
         model.start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { QuickOpenPanel.shared.warmUp() }
     }
 
     func application(_ a: NSApplication, open urls: [URL]) {
@@ -57,10 +58,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func quickOpen(_ s: Any?) { QuickOpenPanel.shared.toggle(over: window.window) }
     @objc func goBack(_ s: Any?) { model.go(-1) }
     @objc func goForward(_ s: Any?) { model.go(1) }
-    @objc func toggleFavorite(_ s: Any?) { if let d = model.current { model.toggleFavorite(d.path) } }
-    @objc func reveal(_ s: Any?) { if let d = model.current { DocActions.reveal(d) } }
-    @objc func copyPath(_ s: Any?) { if let d = model.current { DocActions.copyPath(d) } }
-    @objc func copySource(_ s: Any?) { if let d = model.current { DocActions.copySource(d) } }
+    @objc func goHome(_ s: Any?) { model.showHome() }
+    @objc func goNext(_ s: Any?) { model.openNext() }
+    @objc func toggleFavorite(_ s: Any?) { if let d = model.reading { model.toggleFavorite(d.path) } }
+    @objc func reveal(_ s: Any?) { if let d = model.reading { DocActions.reveal(d) } }
+    @objc func copyPath(_ s: Any?) { if let d = model.reading { DocActions.copyPath(d) } }
+    @objc func copySource(_ s: Any?) { if let d = model.reading { DocActions.copySource(d) } }
     @objc func zoomIn(_ s: Any?) { model.zoom(1) }
     @objc func zoomOut(_ s: Any?) { model.zoom(-1) }
     @objc func zoomReset(_ s: Any?) { model.zoom(nil) }
@@ -79,9 +82,10 @@ extension AppDelegate: NSMenuItemValidation {
         case #selector(goBack): return model.canGoBack
         case #selector(goForward): return model.canGoForward
         case #selector(toggleFavorite):
-            i.title = model.current.map { model.favorites.contains($0.path) } == true ? "取消收藏" : "收藏"
-            return model.current != nil
-        case #selector(reveal), #selector(copyPath), #selector(copySource), #selector(find): return model.current != nil
+            i.title = model.reading.map { model.favorites.contains($0.path) } == true ? "取消收藏" : "收藏"
+            return model.reading != nil
+        case #selector(reveal), #selector(copyPath), #selector(copySource), #selector(find): return model.reading != nil
+        case #selector(goNext): return model.reading.flatMap(model.next) != nil
         case #selector(findNext), #selector(findPrevious): return model.findTotal > 0
         case #selector(toggleOutline): i.state = model.prefs.outline ? .on : .off
         case #selector(toggleFocus): i.state = window?.isFocusMode == true ? .on : .off

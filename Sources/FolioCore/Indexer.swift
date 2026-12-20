@@ -23,6 +23,7 @@ public struct FolderNode: Identifiable, Hashable, Sendable {
 public struct Snapshot: Sendable {
     public var docs: [Doc] = []             // newest first
     public var agents: [AgentGroup] = []
+    public var projects: [Project] = []     // most recently touched first
     public var folders: [FolderNode] = []
     public var isComplete = false           // false while only the cache is shown
     public init() {}
@@ -119,6 +120,7 @@ public final class Indexer: @unchecked Sendable {
             var early = Snapshot()
             early.docs = read(found.files, quick).sorted { $0.modified != $1.modified ? $0.modified > $1.modified : $0.path < $1.path }
             early.agents = Indexer.groupAgents(early.docs)
+            early.projects = Project.all(in: early.docs)
             if !early.docs.isEmpty { DispatchQueue.main.async { [self, early] in onSnapshot?(early) } }
         }
         work.wait()
@@ -210,6 +212,7 @@ public final class Indexer: @unchecked Sendable {
         s.docs = table.values.sorted { $0.modified != $1.modified ? $0.modified > $1.modified : $0.path < $1.path }
         s.isComplete = complete
         s.agents = Indexer.groupAgents(s.docs)
+        s.projects = Project.all(in: s.docs)
         s.folders = config.roots.compactMap { root in Indexer.tree(root: root, docs: s.docs) }
         return s
     }

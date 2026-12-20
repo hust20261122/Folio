@@ -11,7 +11,7 @@
 
   const $ = (id) => document.getElementById(id);
   const root = document.documentElement;
-  const page = $('page'), doc = $('doc'), head = $('head');
+  const page = $('page'), doc = $('doc'), head = $('head'), foot = $('foot');
   const outline = $('outline'), pop = $('pop'), status = $('status'), zoom = $('zoom');
   const { parse, isCJK, escapeHtml } = window.FolioMarkdown;
 
@@ -24,6 +24,10 @@
   let shown = null;         // path of the document whose blocks are on screen
   let renderToken = 0;      // invalidates async work of a previous document
   let headings = [];
+  let nodes = [];           // the top-level blocks in order, wherever they sit (see `intoParts`)
+  let busy = null;          // the load under way
+  let partial = false;      // a long document is on screen but not all of it yet
+  let pending = {};         // what has to wait for the end of it
 
   // ───────────────────────────── Lazy libraries ─────────────────────────────
 
@@ -161,6 +165,14 @@
     }
   }
 
+  // A command or two to paste into a terminal: shown as a slim line, neighbours joined into one block.
+  const SHELL = /^(?:bash|sh|zsh|fish|shell|console|terminal|powershell|pwsh|bat|cmd)$/;
+  function commands(fig) {
+    if (!SHELL.test(fig.dataset.lang || '') || fig.matches('.titled')) return;
+    const code = fig.querySelector('pre > code').textContent.trimEnd();
+    if (code.length < 400 && (code.match(/\n/g) || []).length < 2) fig.classList.add('cmd');
+  }
+
   // ───────────────────────────── Math ─────────────────────────────
 
   function math(node) {
@@ -197,6 +209,13 @@
     'matlab http apache applescript awk fortran ocaml fsharp elm lisp scheme prolog verilog vhdl x86asm armasm solidity handlebars twig stylus ' +
     'properties qml nix crystal d delphi tcl thrift processing mathematica sas stata gherkin glsl accesslog django erb haml puppet reasonml').split(' '));
 
+  // Measured once per document: asking again after each block has changed would lay the whole page out every time.
+  let roomFor = -1, roomSize = 0;
+  function roomWidth() {
+    if (roomFor !== renderToken) { roomFor = renderToken; roomSize = doc.clientWidth; }
+    return roomSize;
+  }
+  addEventListener('resize', () => { roomFor = -1; });
   let cellFor = 0, cellSize = 8;
   function cellWidth() {
     if (cellFor !== renderToken) { cellFor = renderToken; cellSize = parseFloat(getComputedStyle(doc).fontSize) * .84 * .602; }
@@ -210,11 +229,14 @@
     const raw = code.textContent;
     let lang = fig.dataset.lang || '';
     // Hide the language label where the first line of code runs underneath it.
-    let room = doc.clientWidth - 70;
+    let room = roomWidth() - 70;
     for (let li = fig.closest('li'); li; li = li.parentElement.closest('li')) room -= 26;
     if ((width(raw.split('\n', 1)[0]) + lang.length) * cellWidth() > room) fig.classList.add('snug');
     lang = LANG[lang] || lang;
-    if (/[\u2500-\u257f\u2580-\u259f]/.test(raw) && (PLAIN.has(lang) || !window.hljs?.getLanguage(lang))) { diagram(fig, code, raw); return; }
+    if (fig.matches('.diagram')) {
+      if (fig.isConnected) diagram(fig, code, raw); else drawings.push(() => diagram(fig, code, raw));
+      return;
+    }
     if (PLAIN.has(lang) || raw.length > 200000) return;
     if (!window.hljs.getLanguage(lang)) {
       if (!EXTRA.has(lang)) return;
@@ -227,8 +249,12 @@
   // Box drawings made by agents assume a terminal grid: CJK = 2 cells, the rest = 1.
   // Proportional fallback fonts break that, so every off-grid glyph is spaced back onto it.
   const measure = document.createElement('canvas').getContext('2d');
+  function drawing(fig) {
+    const lang = LANG[fig.dataset.lang] || fig.dataset.lang || '';
+    if (/[\u2500-\u257f\u2580-\u259f]/.test(fig.querySelector('pre > code').textContent) && (PLAIN.has(lang) || !window.hljs?.getLanguage(lang))) fig.classList.add('diagram');
+  }
+  let drawings = [];   // need the page's fonts, so they wait until their blocks are in it
   function diagram(fig, code, raw) {
-    fig.classList.add('diagram');
     const style = getComputedStyle(code);
     measure.font = `${style.fontSize} ${style.fontFamily}`;
     const cell = measure.measureText('0').width;
@@ -317,17 +343,53 @@
       const t = e.target;
       if (t.matches('.mermaid')) drawMermaid(t, renderToken);
       else if (t.matches('figure.code')) highlight(t, renderToken);
+      else if (t.matches('.part')) t.querySelectorAll('figure.code').forEach((f) => highlight(f, renderToken));
       else math(t);
     }
   }, { rootMargin: '1200px 0px' });
 
-  function enhance(node, eager) {
+  const each = (node, sel, fn) => { if (node.matches(sel)) fn(node); node.querySelectorAll(sel).forEach(fn); };
+  /** Everything that decides how tall a block is; works before the block is on the page. */
+  function dress(node) {
     figures(node);
     tables(node);
-    const each = (sel, fn) => { if (node.matches(sel)) fn(node); node.querySelectorAll(sel).forEach(fn); };
-    each('figure.code', (f) => (eager ? highlight(f, renderToken) : near.observe(f)));
-    each('figure.mermaid', (f) => near.observe(f));
-    if (eager) math(node); else each('.math', (m) => near.observe(m));
+    each(node, 'figure.code', commands);
+    each(node, 'figure.code', drawing);
+  }
+  function enhance(node, eager) {
+    dress(node);
+    each(node, 'figure.code', (f) => (eager ? highlight(f, renderToken) : near.observe(f)));
+    each(node, 'figure.mermaid', (f) => near.observe(f));
+    if (eager) math(node); else each(node, '.math', (m) => near.observe(m));
+  }
+
+  // A long document is kept in sections of some sixty blocks. Whatever changes later (more text arriving, code
+  // being coloured) then concerns one section and not a page of thousands of blocks. They have no box of their own,
+  // and are only cut where no rule of reader.css looks at both neighbours: not after a heading or a rule, nor between figures.
+  const limits = { long: 400, part: 60 };
+  const glued = (a, b) => /^(?:H[1-6]|HR)$/.test(a.tagName) || (a.tagName === 'FIGURE' && b.tagName === 'FIGURE') || a === nodes[0] || a === nodes[1];
+  function intoParts(list, out) {
+    for (const n of list) {
+      let part = out.at(-1);
+      const last = part?.lastChild;
+      if (!part || (part.childElementCount >= limits.part && !glued(last, n))) {
+        part = document.createElement('section');
+        part.className = 'part';
+        out.push(part);
+      }
+      part.append(n);
+    }
+    return out;
+  }
+
+  /** After a change: neighbours that belong together may have ended up on two sides of a cut. */
+  function mendParts() {
+    const parts = [...doc.querySelectorAll(':scope > .part')];
+    parts.forEach((x, i) => {
+      const next = parts[i + 1];
+      while (next?.firstChild && x.lastChild && glued(x.lastChild, next.firstChild)) next.prepend(x.lastChild);
+      if (!x.firstChild && parts.length > 1) x.remove();
+    });
   }
 
   // ───────────────────────────── Header: byline + properties ─────────────────────────────
@@ -342,6 +404,7 @@
   function buildHead(p, props, stats, hasTitle) {
     const bits = [];
     const b = p.byline || {};
+    if (b.kind) bits.push(`<span class="kind">${escapeHtml(b.kind)}</span>`);
     if (b.agent) bits.push(`<span class="agent" style="--c:${escapeHtml(b.color || '')}"><i></i>${escapeHtml(b.agent)}</span>`);
     if (b.project) bits.push(`<span>${escapeHtml(b.project)}</span>`);
     if (b.modified) bits.push(`<time title="${escapeHtml(b.modifiedFull || '')}">${escapeHtml(b.modified)}</time>`);
@@ -356,10 +419,41 @@
         : /^https?:\/\/\S+$/.test(x.value) ? `<a href="${escapeHtml(x.value)}">${escapeHtml(x.value)}</a>`
         : escapeHtml(x.value);
       const rows = shown.map((x) => `<div><dt>${escapeHtml(x.key)}</dt><dd${x.raw ? ' class="raw"' : ''}>${cell(x)}</dd></div>`).join('');
-      html += `<dl class="props${shown.length > 6 ? ' many' : ''}">${rows}</dl>`;
+      const brief = shown.length <= 6 && shown.every((x) => !x.raw && width(x.list ? x.list.join('  ') : x.value) <= 44);
+      html += `<dl class="props${brief ? ' brief' : ''}">${rows}</dl>`;
     }
     head.innerHTML = html;
   }
+
+  // The opening paragraph, when there is one, is set as an introduction.
+  let lead = null;
+  function setLead() {
+    const p = nodes[nodes[0]?.matches('h1') ? 1 : 0];
+    const ok = p?.matches('p:not(.figure):not(.toc-inline)') && p.nextElementSibling && !p.querySelector('img, br, .remote, .math-display') &&
+      width(p.textContent.trim()) >= 16 && width(p.textContent.trim()) <= 320;
+    if (lead && (lead !== p || !ok)) lead.classList.remove('lead');
+    lead = ok ? p : null;
+    lead?.classList.add('lead');
+    page.classList.toggle('led', !!ok);
+  }
+  // Told by class and not with :has(), which makes every insertion into a long document expensive.
+  function joinCommands() {
+    for (const f of doc.querySelectorAll('figure.cmd')) f.classList.toggle('more', !!f.nextElementSibling?.matches('figure.cmd'));
+  }
+
+  // Themes may number the sections, unless the author already did.
+  const NUMBERED = /^(?:[\d(（#@vV]|第|附录|阶段|步骤|part\b|step\b|phase\b|chapter\b|appendix\b|[一二三四五六七八九十]+[、.．:：\s]|[IVX]+[.、]|\p{Extended_Pictographic})/iu;
+  function setCounted(list) {
+    const h2 = list.filter((h) => h.level === 2 && !h.nested);
+    doc.classList.toggle('counted', h2.length >= 2 && h2.length <= 40 && !h2.some((h) => NUMBERED.test(h.text.trim())));
+  }
+
+  function setFoot(next) {
+    foot.innerHTML = next
+      ? `<button type="button" class="next"><span><small>${escapeHtml(next.label)}</small><b>${escapeHtml(next.title)}</b></span><i></i></button>`
+      : '';
+  }
+  foot.addEventListener('click', (e) => { if (e.target.closest('.next') && current?.next) native('open', { path: current.next.path }); });
 
   // ───────────────────────────── Load & live update ─────────────────────────────
 
@@ -381,12 +475,27 @@
   // Yields to rendering and input. Unlike a timer it is not slowed down while the window is hidden.
   const channel = new MessageChannel(), waiting = [];
   channel.port1.onmessage = () => waiting.shift()?.();
+  // Work in the background takes small bites while the reader is doing something, larger ones otherwise.
+  let touched = 0;
+  for (const kind of ['wheel', 'keydown', 'pointerdown', 'scroll']) addEventListener(kind, () => { touched = performance.now(); }, { passive: true, capture: true });
+  const bite = () => (performance.now() - touched < 400 ? 6 : 24);
+  /** Once what is on the page now has been painted (a window that is not visible paints nothing: then shortly). */
+  const painted = () => new Promise((go) => { requestAnimationFrame(() => breathe().then(go)); setTimeout(go, 120); });
   const breathe = () => new Promise((go) => { waiting.push(go); channel.port2.postMessage(0); });
 
-  async function load(p) {
+  function load(p) {
+    const job = build(p);
+    busy = job;
+    const done = () => { if (busy === job) busy = null; };
+    job.then(done, done);
+    return job;
+  }
+
+  async function build(p) {
     const started = performance.now();
     const token = ++renderToken;
     current = p;
+    pending = {}; partial = false;
     closeZoom(); hidePop(); clearFind(false); status.classList.remove('on');
     const { blocks, props, headings: hs } = parse(p.source, { breaks: !!p.breaks });
     const parsed = performance.now();
@@ -398,49 +507,95 @@
     buildHead(p, props, stats, hasTitle);
     page.classList.toggle('empty', !blocks.length);
 
-    const weight = p.source.length;
-    const eager = weight < 120000;
-    const target = p.line ? Math.max(0, blocks.findIndex((b, i) => b.line <= p.line && (blocks[i + 1]?.line || Infinity) > p.line)) : (p.scroll?.i || 0);
-    const firstBatch = weight < 400000 ? blocks.length : Math.max(160, target + 60);
+    // A long document shows its first screens at once; the rest follows in short slices (below).
+    const long = blocks.length >= limits.long;
+    const eager = p.source.length < 120000 || long;
+    const anchor = p.hash && ` id="${escapeHtml(decodeURIComponentSafe(p.hash.replace(/^#/, '')))}"`;
+    const target = p.line ? Math.max(0, blocks.findIndex((b, i) => b.line <= p.line && (blocks[i + 1]?.line || Infinity) > p.line))
+      : p.hash ? Math.max(0, blocks.findIndex((b) => b.html.includes(anchor)))
+      : (p.scroll?.i || 0);
+    const firstBatch = long ? Math.min(blocks.length, Math.max(120, target + limits.part)) : blocks.length;
+    partial = firstBatch < blocks.length;
 
     const frag = document.createDocumentFragment();
-    const nodes = blocks.slice(0, firstBatch).map(mount);
-    frag.append(...nodes);
-    doc.replaceChildren(frag);
+    nodes = blocks.slice(0, firstBatch).map(mount);
+    const parts = long ? intoParts(nodes, []) : null;
+    frag.append(...(parts || nodes));
+    // Widths are settled and the text is finished before it goes in, so the page is only laid out once.
+    headings = outlineItems(hs);
+    drawings = [];
+    layout(frag);
+    doc.replaceChildren();
     shown = p.path;
-    nodes.forEach((n) => enhance(n, eager));
+    if (!long) nodes.forEach((n) => enhance(n, eager));
+    else nodes.forEach((n, i) => {
+      if (i >= target - 20) { enhance(n, true); return; }
+      dress(n); math(n); each(n, 'figure.mermaid', (f) => near.observe(f));
+    });
+    doc.append(frag);
+    flushDrawings();
+    if (long) parts.forEach((x) => near.observe(x));
+    joinCommands(); setLead(); setCounted(hs); setFoot(partial ? null : p.next);
     setHeadings(hs);
     page.classList.remove('enter'); void page.offsetWidth; page.classList.add('enter');
 
-    if (p.query) { runFind(p.query, { line: p.line }); }
-    else if (p.line) scrollToNode(doc.children[target], false);
+    if (p.query) runFind(p.query, { line: p.line });
+    else if (p.line) scrollToNode(nodes[target], false);
     else if (p.hash) jump(p.hash, false);
     else restore(p.scroll);
+    native('shown', { path: p.path });
+    const first = performance.now() - started;
 
-    // The rest of a very long document is built off-screen in short slices, so reading can start
-    // at once, and then joins the page in one go: every insertion costs a layout of the whole page.
-    if (firstBatch < blocks.length) {
-      const rest = document.createDocumentFragment();
+    if (partial) {
+      touched = performance.now();
+      await painted();
+      if (token !== renderToken) return null;
       for (let at = firstBatch; at < blocks.length;) {
         await breathe();
         if (token !== renderToken) return null;
-        for (const until = performance.now() + 12; at < blocks.length && performance.now() < until;) rest.append(mount(blocks[at++]));
+        const fresh = [], from = parts.length - 1;
+        for (const until = performance.now() + bite(); at < blocks.length && performance.now() < until;) {
+          const n = mount(blocks[at++]);
+          dress(n); math(n);
+          fresh.push(n);
+        }
+        // Whole sections are put together off the page; only the first few blocks may still belong to the last one.
+        intoParts(fresh, parts);
+        doc.append(...parts.slice(from + 1));
+        parts.slice(from + 1).forEach((x) => near.observe(x));
+        fresh.forEach((n) => each(n, 'figure.mermaid', (f) => near.observe(f)));
+        nodes.push(...fresh);
       }
-      const more = [...rest.children];
-      more.forEach((n) => enhance(n, false));
-      doc.append(rest);
-      measureHeadings();
+      joinCommands(); setFoot(p.next);
+      finish(p);
     }
     resolveWiki(token);
     const ms = performance.now() - started;
-    native('rendered', { path: p.path, ms, parse: parsed - started, blocks: blocks.length, total: stats.total, minutes: stats.minutes });
+    native('rendered', { path: p.path, ms, first, parse: parsed - started, blocks: blocks.length, total: stats.total, minutes: stats.minutes });
     return { ms, blocks: blocks.length };
+  }
+  function flushDrawings() { const list = drawings; drawings = []; list.forEach((draw) => draw()); }
+
+  /** The last block of a long document is in: do what could not be done without it. */
+  function finish(p) {
+    const { jump: to, place } = pending;
+    partial = false;
+    measureHeadings();
+    if (find.query) { if (find.ranges.length) runFind(find.query, { keep: true }); else runFind(find.query, { line: p.line }); }
+    if (to) jump(to);
+    if (place) reportPlace();
   }
 
   /** The file changed on disk: keep every unchanged block, fade in the new ones, hold the scroll position. */
   async function update(p) {
-    // A change can arrive while the first load is still waiting for its libraries: nothing to patch yet.
-    if (shown !== p.path) return load(current?.path === p.path ? { ...current, ...p } : p);
+    // A change can arrive while the document is still being put on the page: it waits, and only the latest counts.
+    if (busy && current?.path === p.path) {
+      pending.update = p;
+      await busy.catch(() => {});
+      if (pending.update !== p || busy || current?.path !== p.path) return null;
+      pending.update = null;
+    }
+    if (shown !== p.path) return load(p);
     const token = ++renderToken;
     current = { ...current, ...p };
     const { blocks, props, headings: hs } = parse(p.source, { breaks: !!current.breaks });
@@ -448,31 +603,51 @@
     if (token !== renderToken) return null;
     const { stats, hasTitle } = describe(blocks, p.source);
 
-    const old = [...doc.children];
+    const old = nodes;
     let a = 0;
     while (a < old.length && a < blocks.length && old[a]._sig === blocks[a].html) { old[a]._line = blocks[a].line; a++; }
     let oz = old.length, nz = blocks.length;
     while (oz > a && nz > a && old[oz - 1]._sig === blocks[nz - 1].html) { oz--; nz--; old[oz]._line = blocks[nz].line; }
 
-    const pinnedToEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 80 && scrollY > 0;
     const pool = new Map();
-    old.slice(a, oz).forEach((n) => pool.set(n._sig, [...(pool.get(n._sig) || []), n]));
+    old.slice(a, oz).forEach((n) => { const same = pool.get(n._sig); if (same) same.push(n); else pool.set(n._sig, [n]); });
+    const plan = blocks.slice(a, nz).map((block) => ({ block, node: pool.get(block.html)?.shift() }));
+    // Rewritten from top to bottom: quicker to set anew, from where the reader is.
+    if (plan.filter((x) => !x.node).length > limits.long) {
+      const { i, node } = topBlock(), query = find.query;
+      const made = await load({ ...current, query: null, line: null, hash: null, scroll: { i, dy: node ? node.getBoundingClientRect().top : 0 } });
+      if (made && query) runFind(query, { keep: true });
+      return made;
+    }
+
+    const pinnedToEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 80 && scrollY > 0;
     const fresh = [];
-    const middle = blocks.slice(a, nz).map((b) => {
-      const reuse = pool.get(b.html)?.shift();
-      if (reuse) { reuse._line = b.line; return reuse; }
-      const n = mount(b);
+    const middle = plan.map(({ block, node }) => {
+      if (node) { node._line = block.line; return node; }
+      const n = mount(block);
       fresh.push(n);
       return n;
     });
     keepAnchor(() => {
       buildHead(current, props, stats, hasTitle);
-      const before = old[oz] || null;
-      old.slice(a, oz).forEach((n) => { if (!middle.includes(n)) n.remove(); });
-      middle.forEach((n) => doc.insertBefore(n, before));
+      const kept = new Set(middle), stay = old.slice(a, oz).filter((n) => kept.has(n)), moved = new Set();
+      const before = old[oz] || null, home = before?.parentNode || old.at(-1)?.parentNode || doc;
+      old.slice(a, oz).forEach((n) => { if (!kept.has(n)) n.remove(); });
+      // Blocks that kept their order are not touched; the others go in between them.
+      let k = 0;
+      for (const n of middle) {
+        while (moved.has(stay[k])) k++;
+        if (n === stay[k]) { k++; continue; }
+        const next = stay[k] || before;
+        if (next) next.before(n); else home.append(n);
+        moved.add(n);
+      }
+      nodes = [...old.slice(0, a), ...middle, ...old.slice(oz)];
+      mendParts();
       fresh.forEach((n) => { enhance(n, true); n.classList.add('fresh'); n.addEventListener('animationend', () => n.classList.remove('fresh'), { once: true }); });
     });
     page.classList.toggle('empty', !blocks.length);
+    joinCommands(); setLead(); setCounted(hs); setFoot(current.next);
     setHeadings(hs);
     if (pinnedToEnd) scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
     if (find.query) runFind(find.query, { keep: true });
@@ -495,7 +670,7 @@
   // ───────────────────────────── Scroll memory ─────────────────────────────
 
   function topBlock() {
-    const kids = doc.children;
+    const kids = nodes;
     let lo = 0, hi = kids.length - 1, best = 0;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
@@ -515,7 +690,7 @@
   }
 
   function restore(s) {
-    const node = s && s.i >= 0 ? doc.children[s.i] : null;
+    const node = s && s.i >= 0 ? nodes[s.i] : null;
     if (!node || (s.i === 0 && s.dy >= 0)) { scrollTo(0, 0); return; }
     scrollTo(0, node.getBoundingClientRect().top + scrollY - s.dy);
   }
@@ -525,16 +700,18 @@
     hidePop();
     trackOutline();
     clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(() => {
-      if (!current) return;
-      const { i, node } = topBlock();
-      const max = document.documentElement.scrollHeight - innerHeight;
-      native('scroll', {
-        path: current.path, i: scrollY < 4 ? 0 : i, dy: scrollY < 4 || !node ? 0 : Math.round(node.getBoundingClientRect().top),
-        progress: max > 4 ? Math.min(1, scrollY / max) : 1,
-      });
-    }, 180);
+    // How far one has read can only be told once the whole text is there.
+    scrollTimer = setTimeout(() => { if (partial) pending.place = true; else reportPlace(); }, 180);
   }, { passive: true });
+  function reportPlace() {
+    if (!current) return;
+    const { i, node } = topBlock();
+    const max = document.documentElement.scrollHeight - innerHeight;
+    native('scroll', {
+      path: current.path, i: scrollY < 4 ? 0 : i, dy: scrollY < 4 || !node ? 0 : Math.round(node.getBoundingClientRect().top),
+      progress: max > 4 ? Math.min(1, scrollY / max) : 1,
+    });
+  }
 
   function scrollToNode(node, smooth = true) {
     if (!node) return;
@@ -548,7 +725,7 @@
     const esc = CSS.escape(id);
     const node = doc.querySelector('#' + esc) || doc.querySelector(`a[name="${esc}"]`) ||
       [...doc.querySelectorAll('h1,h2,h3,h4,h5,h6')].find((h) => h.textContent.trim() === id || h.id === FolioMarkdown.slugify(id));
-    if (!node) return false;
+    if (!node) { if (partial) pending.jump = id; return false; }
     scrollToNode(node, smooth);
     node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash');
     return true;
@@ -558,19 +735,30 @@
   // ───────────────────────────── Outline ─────────────────────────────
 
   let marks = [];
-  function setHeadings(list) {
+  function outlineItems(list) {
     const h1s = list.filter((h) => h.level === 1);
     let items = h1s.length === 1 && list[0] === h1s[0] ? list.slice(1) : list;
     items = items.filter((h) => h.text && !h.nested);
     const min = Math.min(...items.map((h) => h.level), 6);
-    items = items.filter((h) => h.level <= min + 2);
-    headings = items;
+    return items.filter((h) => h.level <= min + 2);
+  }
+  function setHeadings(list) {
+    const items = headings = outlineItems(list);
+    const min = Math.min(...items.map((h) => h.level), 6);
     outline.classList.toggle('none', items.length < 2);
     outline.innerHTML = '<div class="rail"></div><div class="panel"><div class="scroll"></div></div>';
     const rail = outline.firstChild, list2 = outline.querySelector('.scroll');
     rail.innerHTML = items.length <= 48 ? items.map((h) => `<i class="l${h.level - min}"></i>`).join('') : '';
     if (items.length > 48) rail.innerHTML = items.filter((h) => h.level === min).slice(0, 48).map(() => '<i class="l0"></i>').join('');
-    list2.innerHTML = items.map((h) => `<a class="l${h.level - min}" href="#${escapeHtml(h.id)}" title="${escapeHtml(h.text)}">${escapeHtml(h.text)}</a>`).join('');
+    // In groups, like the text itself: marking another entry then concerns sixty neighbours, not thousands.
+    const entries = items.map((h) => `<a class="l${h.level - min}" href="#${escapeHtml(h.id)}" title="${escapeHtml(h.text)}">${escapeHtml(h.text)}</a>`);
+    let groups = '';
+    for (let i = 0; i < entries.length; i += limits.part) groups += `<div>${entries.slice(i, i + limits.part).join('')}</div>`;
+    list2.innerHTML = groups;
+    links = [...list2.querySelectorAll('a')]; activeIndex = -1;
+    // With many headings only the upper ones have a tick; the others share the one before them.
+    let tick = -1;
+    ticks = items.map((h) => rail.children[items.length <= 48 || h.level === min ? ++tick : tick]);
     const toc = doc.querySelectorAll('p');
     for (const p of toc) {
       if (/^\[{1,2}toc\]{1,2}$/i.test(p.textContent.trim())) {
@@ -578,42 +766,49 @@
         p.innerHTML = items.map((h) => `<a class="l${h.level - min}" href="#${escapeHtml(h.id)}">${escapeHtml(h.text)}</a>`).join('');
       }
     }
+    layout();
     measureHeadings();
     native('outline', { count: items.length });
   }
 
   function measureHeadings() {
+    let last = 0;
     marks = headings.map((h) => {
-      const n = doc.querySelector('#' + CSS.escape(h.id));
-      return n ? n.getBoundingClientRect().top + scrollY : 0;
+      const n = document.getElementById(h.id);
+      return last = n ? n.getBoundingClientRect().top + scrollY : partial ? Infinity : last;
     });
     trackOutline();
   }
   let measureTimer = 0;
   new ResizeObserver(() => { clearTimeout(measureTimer); measureTimer = setTimeout(measureHeadings, 80); }).observe(doc);
 
-  // The contents list sits beside the text when both fit; otherwise it folds into the rail.
-  function layout() {
-    root.classList.toggle('pin-outline', innerWidth >= page.offsetWidth + 2 * 238);
+  // The contents list sits in the margin of a centred page when the window is wide, beside the text when
+  // both just fit, and folds into a rail of ticks when there is no room (widths as in reader.css).
+  let columnWidth = 720;
+  function layout(content = doc) {
+    const listed = headings.length >= 2 && root.dataset.outline !== 'hidden';
+    const centred = innerWidth >= Math.min(columnWidth, innerWidth - 96) + 2 * 238;
+    const least = content.querySelector('th:nth-child(5)') ? 680 : 520;   // wide tables come first
+    const beside = listed && !centred && innerWidth >= 48 + Math.min(columnWidth, least) + 40 + 190;
+    root.classList.toggle('beside', beside);
+    root.classList.toggle('pin-outline', centred || beside);
   }
-  addEventListener('resize', layout);
+  addEventListener('resize', () => layout());
 
-  let activeIndex = -1;
+  let activeIndex = -1, links = [], ticks = [];
   function trackOutline() {
     if (!marks.length) { activeIndex = -1; return; }
     const y = scrollY + 90;
     const atEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 4;
     let i = -1;
     while (i + 1 < marks.length && marks[i + 1] <= y) i++;
-    if (atEnd && scrollY > 0) i = marks.length - 1;
-    const links = outline.querySelectorAll('.scroll a');
-    if (i === activeIndex && links[i]?.classList.contains('on')) return;
+    if (atEnd && scrollY > 0 && !partial) i = marks.length - 1;
+    if (i === activeIndex) return;
+    for (const list of [links, ticks]) { list[activeIndex]?.classList.remove('on'); list[i]?.classList.add('on'); }
     activeIndex = i;
-    links.forEach((a, k) => a.classList.toggle('on', k === i));
-    outline.querySelectorAll('.rail i').forEach((a, k) => a.classList.toggle('on', k === i));
     const on = links[i];
     if (on) {
-      const box = on.parentElement;
+      const box = outline.querySelector('.scroll');
       if (on.offsetTop < box.scrollTop + 24 || on.offsetTop + on.offsetHeight > box.scrollTop + box.clientHeight - 24) {
         box.scrollTop = on.offsetTop - box.clientHeight / 2;
       }
@@ -629,7 +824,7 @@
     const needle = query.toLowerCase();
     const ranges = [];
     const walker = document.createTreeWalker(page, NodeFilter.SHOW_TEXT, {
-      acceptNode: (n) => (n.parentElement.closest('figcaption, .katex-mathml, svg, .byline, .co-icon') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+      acceptNode: (n) => (n.parentElement.closest('figcaption, .katex-mathml, svg, .byline, .co-icon, #foot') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
     });
     // Join the text of each leaf block so matches may span <strong>, highlighted tokens, …
     const BLOCK = 'p,li,h1,h2,h3,h4,h5,h6,td,th,pre,dt,dd,summary,.co-title,.math-block,div';
@@ -684,7 +879,7 @@
     else {
       let from = 8;
       if (line) {
-        const node = [...doc.children].reverse().find((n) => n._line && n._line <= line);
+        const node = nodes.findLast((n) => n._line && n._line <= line);
         if (node) from = node.getBoundingClientRect().top - 2;
       }
       const i = find.ranges.findIndex((r) => r.getBoundingClientRect().top >= from);
@@ -765,6 +960,8 @@
     span.className = 'broken';
     span.textContent = (el.alt ? el.alt + ' · ' : '') + '图片不存在';
     span.title = el.dataset.path || el.dataset.remote || '';
+    const at = nodes.indexOf(el);
+    if (at >= 0) { span._line = el._line; nodes[at] = span; }
     el.replaceWith(span);
   }, true);
 
@@ -864,10 +1061,12 @@
 
   // ───────────────────────────── Appearance ─────────────────────────────
 
-  function setStyle({ theme, dark, vars, serif, outline: mode }) {
+  function setStyle({ theme, dark, vars, serif, serifHead, outline: mode }) {
     keepAnchor(() => {
       if (serif != null) root.classList.toggle('serif', serif);
+      if (serifHead != null) root.classList.toggle('serif-head', serifHead);
       if (vars) for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v);
+      if (vars?.['--measure']) columnWidth = parseFloat(vars['--measure']);
       if (dark != null) root.classList.toggle('dark', dark);
       if (theme) root.dataset.theme = theme;
       if (mode) root.dataset.outline = mode;
@@ -883,11 +1082,11 @@
   }
 
   function clear() {
-    renderToken++; current = null; shown = null; headings = []; marks = [];
-    doc.replaceChildren(); head.replaceChildren(); outline.classList.add('none');
+    renderToken++; current = null; shown = null; headings = []; marks = []; nodes = []; lead = null;
+    doc.replaceChildren(); head.replaceChildren(); foot.replaceChildren(); outline.classList.add('none');
   }
 
-  window.folio = { load, update, setStyle, find: runFind, findStep, clearFind, jump, scrollPage, closeZoom, clear };
+  window.folio = { load, update, setStyle, find: runFind, findStep, clearFind, jump, scrollPage, closeZoom, clear, limits };
 
   // Warm the libraries most documents need, after the first paint.
   const idle = window.requestIdleCallback || ((f) => setTimeout(f, 200));

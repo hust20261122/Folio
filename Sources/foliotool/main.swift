@@ -1,4 +1,4 @@
-// Developer tool. `foliotool check | scan [dir…] | find <words> | grep <words> | bench <n> | snap <in.md> <out.png> [options]`
+// Developer tool. `foliotool check | page | scan [dir…] | find <words> | grep <words> | bench <n> | snap <in.md> <out.png> [options]`
 import AppKit
 import FolioCore
 import FolioReader
@@ -16,6 +16,7 @@ func library(_ roots: [String]) -> Indexer { Indexer(config: LibraryConfig(home:
 
 switch args.first {
 case "check": exit(Checks.run() ? 0 : 1)
+case "page": PageChecks.run()
 
 case "scan":
     let roots = args.dropFirst().filter { !$0.hasPrefix("--") && $0 != option("home") }
@@ -57,5 +58,5 @@ case "snap":
     guard args.count >= 3 else { fail("snap <in.md> <out.png> [--theme id] [--width n] [--height n] [--line n] [--find q] [--serif] [--full] [--js code]") }
     Snapshotter.run(input: args[1], output: args[2])
 
-default: fail("usage: foliotool check | scan | find | grep | bench | snap")
+default: fail("usage: foliotool check | page | scan | find | grep | bench | snap")
 }

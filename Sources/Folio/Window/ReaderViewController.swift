@@ -10,6 +10,7 @@ final class ReaderViewController: NSViewController {
     private var bag = Set<AnyCancellable>()
     private var findBar: NSHostingView<FindBar>?
     private let find = FindModel()
+    private var home: NSView?
 
     init(model: AppModel) { self.model = model; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError() }
@@ -34,10 +35,48 @@ final class ReaderViewController: NSViewController {
         model.$theme.sink { [weak self] t in (self?.view as? ThemedView)?.color = Theme.color(t.bg) }.store(in: &bag)
         model.$current.map { $0?.path }.removeDuplicates().dropFirst().sink { [weak self] _ in self?.hideFind(restoreFocus: false) }.store(in: &bag)
         find.$query.dropFirst().removeDuplicates().sink { [model] q in if q.isEmpty { model.reader.clearFind() } else { model.reader.find(q) } }.store(in: &bag)
+        model.$isHome.removeDuplicates().sink { [weak self] on in self?.show(home: on) }.store(in: &bag)
         model.reader.onEscape = { [weak self] in self?.hideFind(restoreFocus: true) }
     }
 
+    /// The 今日 page lies over the reader and is built anew each time, so its dates are always right.
+    private func show(home on: Bool) {
+        let calm = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || view.window == nil
+        if on, home == nil {
+            hideFind(restoreFocus: false)
+            let page = NSHostingView(rootView: HomeView(model: model))
+            page.sizingOptions = []
+            page.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(page)
+            NSLayoutConstraint.activate([
+                page.leadingAnchor.constraint(equalTo: view.leadingAnchor), page.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                page.topAnchor.constraint(equalTo: view.topAnchor), page.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            ])
+            home = page
+            model.reader.webView.setAccessibilityHidden(true)
+            guard !calm else { return }
+            page.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.2; page.animator().alphaValue = 1 }
+        } else if !on, let page = home {
+            home = nil
+            model.reader.webView.setAccessibilityHidden(false)
+            if calm { page.removeFromSuperview(); return }
+            // Uncover the document once it is there, so the old one does not flash up in between.
+            var left = false
+            let leave = {
+                guard !left else { return }
+                left = true
+                NSAnimationContext.runAnimationGroup({ $0.duration = 0.12; $0.timingFunction = CAMediaTimingFunction(name: .easeOut); page.animator().alphaValue = 0 },
+                                                     completionHandler: { MainActor.assumeIsolated { page.removeFromSuperview() } })
+            }
+            if model.pageReady { leave(); return }
+            model.onPageReady = { [model] in model.onPageReady = nil; leave() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { leave() }
+        }
+    }
+
     func showFind() {
+        guard !model.isHome else { return }
         if findBar == nil {
             let bar = NSHostingView(rootView: FindBar(find: find, model: model, step: { [weak self] in self?.step($0) }, close: { [weak self] in self?.hideFind(restoreFocus: true) }))
             bar.translatesAutoresizingMaskIntoConstraints = false

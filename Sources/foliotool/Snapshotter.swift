@@ -18,18 +18,20 @@ enum Snapshotter {
             window.contentView = reader.webView
             window.orderBack(nil)
             var type = Typography()
-            if args.contains("--serif") { type.face = .serif }
-            let theme = Theme.find(option("theme") ?? "snow")!
+            if args.contains("--serif") { type.face = .serif } else if args.contains("--sans") { type.face = .sans }
+            guard let theme = Theme.find(option("theme") ?? "snow") else { fail("unknown theme; one of: " + Theme.all.map(\.id).joined(separator: " ")) }
             window.backgroundColor = Theme.color(theme.bg)
             reader.setStyle(theme: theme, type: type, outline: true)
             var r = RenderRequest(path: path, title: ((path as NSString).lastPathComponent as NSString).deletingPathExtension, source: source)
             let info = Scanner.info(path: path)
             let a = Attribution(home: NSHomeDirectory(), roots: [], tags: [:]).attribute(path: path, properties: [:])
             r.agentName = Agent.find(a.agent)?.name ?? "Claude"; r.agentColor = Agent.find(a.agent ?? "claude")?.color
+            r.kind = a.kind == .document ? nil : a.kind.name
+            if let n = option("next") { r.next = .init(path: n, title: n, label: "同项目的下一篇") }
             r.project = a.project; r.modified = info?.modified
             r.line = option("line").flatMap(Int.init); r.query = option("find")
             reader.onRendered = { _, s in
-                print(String(format: "rendered in %.1f ms (parse %.1f), %d blocks, %d words", s.milliseconds, s.parse, s.blocks, s.words))
+                print(String(format: "rendered in %.1f ms (first screen %.1f, parse %.1f), %d blocks, %d words", s.milliseconds, s.first, s.parse, s.blocks, s.words))
                 DispatchQueue.main.asyncAfter(deadline: .now() + (Double(option("wait") ?? "") ?? 0.7)) {
                     let js = option("js") ?? "null"
                     reader.webView.callAsyncJavaScript("document.head.insertAdjacentHTML('beforeend', '<style>*,::before,::after{animation:none!important;transition:none!important}</style>'); return await (async () => { \(js.contains("return") ? js : "return (" + js + ")") })()", arguments: [:], in: nil, in: .page) { result in

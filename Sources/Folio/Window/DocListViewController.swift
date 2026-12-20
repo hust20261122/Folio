@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import SwiftUI
 import FolioCore
 import FolioReader
 
@@ -14,7 +15,7 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
     private var rows: [Row] = [.title]
     private var bag = Set<AnyCancellable>()
     private var syncing = false
-    private var emptyLabel = NSTextField(labelWithString: "")
+    private lazy var empty: NSHostingView<EmptyNote> = { let v = NSHostingView(rootView: EmptyNote(model: model, note: nil)); v.isHidden = true; return v }()
     private(set) lazy var filterMenu: NSMenu = { let m = NSMenu(); m.delegate = filterBuilder; return m }()
     private lazy var filterBuilder = MenuBuilder { [weak self] in self?.filterItems() ?? [] }
 
@@ -46,16 +47,15 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
-        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-        emptyLabel.font = .systemFont(ofSize: 13)
-        emptyLabel.alignment = .center
+        empty.translatesAutoresizingMaskIntoConstraints = false
+        empty.sizingOptions = [.intrinsicContentSize]
         root.addSubview(scroll)
-        root.addSubview(emptyLabel)
+        root.addSubview(empty)
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: root.topAnchor), scroll.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            emptyLabel.centerXAnchor.constraint(equalTo: root.centerXAnchor), emptyLabel.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -20),
-            emptyLabel.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 24),
+            empty.leadingAnchor.constraint(equalTo: root.leadingAnchor), empty.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            empty.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -30),
         ])
         view = root
     }
@@ -73,10 +73,9 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
             self.syncSelection(reveal: true)
         }.store(in: &bag)
         model.$unread.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshVisible() }.store(in: &bag)
-        model.$theme.receive(on: DispatchQueue.main).sink { [weak self] t in
+        Publishers.CombineLatest3(model.$theme, model.$tints, model.$prefs.map(\.type.face).removeDuplicates()).receive(on: DispatchQueue.main).sink { [weak self] t, _, _ in
             guard let self else { return }
             (self.view as? ThemedView)?.color = Theme.color(t.list)
-            self.emptyLabel.textColor = Theme.color(t.text3)
             self.refreshVisible()
         }.store(in: &bag)
         // "12 分钟前" has to keep moving.
@@ -88,6 +87,7 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
     // MARK: Data
 
     private func rebuild() {
+        guard model.collection != .today else { return }
         var docs = model.docs(in: model.collection)
         if let k = model.kind { docs = docs.filter { $0.kind == k } }
         var next: [Row] = [.title]
@@ -104,12 +104,12 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
             if let dated { let s = sections.name(dated(d)); if s != last { next.append(.header(s)); last = s } }
             next.append(.doc(d))
         }
-        emptyLabel.stringValue = docs.isEmpty && model.snapshot.isComplete ? emptyText : ""
+        say(docs.isEmpty && model.snapshot.isComplete ? emptyNote : nil)
         if docs.isEmpty, !model.snapshot.isComplete {
             // Only worth saying when it takes noticeably long, that is, while macOS waits for an answer.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 guard let self, !self.model.snapshot.isComplete, self.rows.count <= 1 else { return }
-                self.emptyLabel.stringValue = self.emptyText
+                self.say(self.emptyNote)
             }
         }
         guard next != rows else { refreshVisible(); return }
@@ -120,22 +120,23 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
         syncSelection(reveal: false)
     }
 
-    private static let deniedText = "没有权限读取这个文件夹\n\n打开“系统设置 › 隐私与安全性 ›\n文件与文件夹”，允许 Folio 访问"
+    private func say(_ note: EmptyNote.Note?) { if note == nil, empty.isHidden { return }; empty.rootView = EmptyNote(model: model, note: note); empty.isHidden = note == nil }
     private func denied(_ path: String) -> Bool {
         if let d = opendir(path) { closedir(d); return false }
         return errno == EPERM || errno == EACCES
     }
 
-    private var emptyText: String {
-        if model.kind != nil { return "这里没有“\(model.kind!.name)”类的文档" }
-        if !model.snapshot.isComplete { return "正在整理资料库…\n\n如果系统询问能否访问“文稿”，\n请点“允许”" }
+    private var emptyNote: EmptyNote.Note {
+        let refused = EmptyNote.Note("lock", "没有权限读取", "打开“系统设置 › 隐私与安全性 › 文件与文件夹”，允许 Folio 访问")
+        if let k = model.kind { return .init(k.symbol, "没有“\(k.name)”", "这里没有这一类的文档", button: ("显示全部类型", { [model] in model.kind = nil })) }
+        if !model.snapshot.isComplete { return .init("hourglass", "正在整理资料库", "如果系统询问能否访问“文稿”，请点“允许”") }
         switch model.collection {
-        case .unread: return "没有新的产出，都读过了"
-        case .favorites: return "按 ⌘D 收藏正在读的文档"
-        case .recent: return "读过的文档会出现在这里"
-        case .all where model.roots.contains(where: denied): return Self.deniedText
-        case .folder(let path) where denied(path): return Self.deniedText
-        default: return "这里没有 Markdown 文档"
+        case .unread: return .init("checkmark.circle", "都读过了", "agent 写出新文档时，会先出现在这里")
+        case .favorites: return .init("star", "还没有收藏", "读到想留下的文档，按 ⌘D")
+        case .recent: return .init("clock", "还没有读过的", "打开过的文档会按时间排在这里")
+        case .all where model.roots.contains(where: denied): return refused
+        case .folder(let path) where denied(path): return refused
+        default: return .init("doc.text", "没有 Markdown", "把文件夹拖进窗口，就能加入资料库")
         }
     }
 
@@ -161,9 +162,9 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
     func numberOfRows(in t: NSTableView) -> Int { rows.count }
     func tableView(_ t: NSTableView, heightOfRow r: Int) -> CGFloat {
         switch rows[r] {
-        case .title: 54
-        case .header: 32
-        case .doc(let d): d.excerpt.isEmpty ? 56 : d.hasShortExcerpt ? 74 : 92
+        case .title: 66
+        case .header: 34
+        case .doc: 78
         }
     }
     func tableView(_ t: NSTableView, shouldSelectRow r: Int) -> Bool { if case .doc = rows[r] { true } else { false } }
@@ -183,12 +184,18 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
         let theme = model.theme
         switch row {
         case .title:
-            let n = rows.reduce(0) { if case .doc = $1 { $0 + 1 } else { $0 } }
-            (v as? ListTitleView)?.set(title: model.title(of: model.collection), detail: (model.kind.map { $0.name + " · " } ?? "") + "\(n) 篇", theme: theme)
+            let docs = rows.compactMap { if case .doc(let d) = $0 { d } else { nil } }
+            var tint: Tint?, parts = [model.kind?.name, docs.isEmpty ? nil : "\(docs.count) 篇"].compactMap { $0 }
+            if case .project(let path, _) = model.collection {
+                tint = model.tint(path: path)
+                let by = Set(docs.compactMap(\.agent)); parts += Agent.all.filter { by.contains($0.id) }.map(\.name)
+            }
+            (v as? ListTitleView)?.set(title: model.title(of: model.collection), detail: parts.joined(separator: " · "), tint: tint, theme: theme, type: model.prefs.type)
         case .header(let s): (v as? ListHeaderView)?.set(s, theme: theme)
         case .doc(let d):
             let date = model.collection == .recent ? (model.lastOpened(d) ?? d.modified) : model.sort == .created ? d.created : d.modified
-            (v as? DocCellView)?.set(d, date: date, unread: model.unread.contains(d.path), theme: theme)
+            let inside = if case .project = model.collection { true } else { false }
+            (v as? DocCellView)?.set(d, date: date, unread: model.unread.contains(d.path), project: inside ? nil : model.projectTitle(d), tint: model.tint(d), theme: theme)
         }
     }
 
@@ -284,20 +291,26 @@ private func label(_ size: CGFloat, _ weight: NSFont.Weight = .regular, lines: I
 
 private final class ListTitleView: NSView {
     private let title = label(20, .bold), detail = label(12)
+    private var tint: Tint?, theme = Theme.all[0]
     override init(frame: NSRect) { super.init(frame: frame); addSubview(title); addSubview(detail) }
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
-    func set(title t: String, detail d: String, theme: Theme) {
+    func set(title t: String, detail d: String, tint: Tint?, theme: Theme, type: Typography) {
         title.stringValue = t; detail.stringValue = d
+        title.font = theme.titleFont(20, type)
         title.textColor = Theme.color(theme.text); detail.textColor = Theme.color(theme.text3)
-        needsLayout = true
+        self.tint = tint; self.theme = theme
+        needsLayout = true; needsDisplay = true
+    }
+    private var tile: NSRect { NSRect(x: 20, y: 12, width: 38, height: 38) }
+    override func draw(_ dirty: NSRect) {
+        if let tint, let c = NSGraphicsContext.current?.cgContext { CoverArt.tile(title.stringValue, tint, theme, in: tile, c) }
     }
     override func layout() {
         super.layout()
-        let dw = ceil(detail.cell?.cellSize.width ?? 0) + 4
-        let tw = min(ceil(title.cell?.cellSize.width ?? 0) + 4, bounds.width - 36 - dw - 8)
-        title.frame = NSRect(x: 18, y: 10, width: tw, height: 26)
-        detail.frame = NSRect(x: 18 + tw + 6, y: 17, width: dw, height: 16)
+        let x: CGFloat = tint == nil ? 18 : tile.maxX + 10
+        title.frame = NSRect(x: x, y: 8, width: bounds.width - x - 18, height: 28)
+        detail.frame = NSRect(x: x, y: 36, width: bounds.width - x - 18, height: 16)
     }
 }
 
@@ -310,20 +323,12 @@ private final class ListHeaderView: NSView {
     override func layout() { super.layout(); text.frame = NSRect(x: 20, y: 13, width: bounds.width - 40, height: 15) }
 }
 
-private extension Doc {
-    /// Fits on one line even in the narrowest list. An estimate is enough and keeps row heights free of text layout.
-    var hasShortExcerpt: Bool {
-        var w: CGFloat = 0
-        for c in excerpt.unicodeScalars { w += c.value < 0x2E80 ? 7 : 12; if w > 224 { return false } }
-        return true
-    }
-}
-
+/// A small cover, the title, what it is about, where it belongs.
 private final class DocCellView: NSView {
-    private let title = label(13.5, .semibold), time = label(11), excerpt = label(12, lines: 2), meta = label(11)
+    private let title = label(13.5, .semibold, lines: 2), time = label(11), excerpt = label(12), meta = label(11)
     private let dot = CALayer(), agent = CALayer()
-    private var short = false
-    private static let spacing: NSParagraphStyle = { let p = NSMutableParagraphStyle(); p.lineSpacing = 2; p.lineBreakMode = .byWordWrapping; return p }()
+    private var kind = DocKind.document, tint = Tint.none, theme = Theme.all[0]
+    private static let spacing: NSParagraphStyle = { let p = NSMutableParagraphStyle(); p.lineSpacing = 1; p.lineBreakMode = .byWordWrapping; return p }()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -335,20 +340,16 @@ private final class DocCellView: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override var isFlipped: Bool { true }
 
-    func set(_ d: Doc, date: Date, unread: Bool, theme: Theme) {
-        title.stringValue = d.title
-        title.textColor = Theme.color(theme.text)
+    func set(_ d: Doc, date: Date, unread: Bool, project: String?, tint: Tint, theme: Theme) {
+        title.attributedStringValue = NSAttributedString(string: d.title, attributes: [
+            .font: NSFont.systemFont(ofSize: 13.5, weight: .semibold), .foregroundColor: Theme.color(theme.text), .paragraphStyle: DocCellView.spacing,
+        ])
         time.stringValue = RelativeDate.string(date, short: true)
         time.textColor = Theme.color(theme.text3)
-        excerpt.isHidden = d.excerpt.isEmpty
-        short = d.hasShortExcerpt
-        excerpt.attributedStringValue = NSAttributedString(string: d.excerpt, attributes: [
-            .font: NSFont.systemFont(ofSize: 12), .foregroundColor: Theme.color(theme.text2), .paragraphStyle: DocCellView.spacing,
-        ])
-        var parts: [String] = []
-        if let p = d.project { parts.append(p) }
-        if d.kind != .document { parts.append(d.kind.name) }
-        if !d.fileName.hasPrefix(d.title) { parts.append(d.fileName) }
+        excerpt.stringValue = d.excerpt
+        excerpt.textColor = Theme.color(theme.text2)
+        var parts = [project, d.kind == .document ? nil : d.kind.name].compactMap { $0 }
+        if !d.fileName.hasPrefix(d.title), parts.count < 2 { parts.append(d.fileName) }
         meta.stringValue = parts.joined(separator: " · ")
         meta.textColor = Theme.color(theme.text3)
         dot.isHidden = !unread
@@ -356,22 +357,56 @@ private final class DocCellView: NSView {
         let a = Agent.find(d.agent)
         agent.isHidden = a == nil
         agent.backgroundColor = a.map { Theme.color($0.color).cgColor }
+        kind = d.kind; self.tint = tint; self.theme = theme
         toolTip = d.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
         setAccessibilityLabel("\(d.title)，\(parts.joined(separator: "，"))\(unread ? "，未读" : "")")
-        needsLayout = true
+        needsLayout = true; needsDisplay = true
     }
+
+    private var cover: NSRect { NSRect(x: 20, y: 12, width: 40, height: 54) }
+    override func draw(_ dirty: NSRect) { if let c = NSGraphicsContext.current?.cgContext { CoverArt.thumb(kind, tint, theme, in: cover, c) } }
 
     override func layout() {
         super.layout()
-        let x: CGFloat = 20, w = bounds.width - 40
-        let tw = ceil(time.cell?.cellSize.width ?? 0) + 4
-        time.frame = NSRect(x: x + w - tw, y: 12, width: tw, height: 15)
-        title.frame = NSRect(x: x - 2, y: 10, width: w - tw - 8, height: 18)
-        var y: CGFloat = 31
-        if !excerpt.isHidden { excerpt.frame = NSRect(x: x - 2, y: y, width: w + 4, height: short ? 16 : 34); y += short ? 19 : 37 }
-        let hasAgent = !agent.isHidden
+        let x = cover.maxX + 12, w = bounds.width - x - 18
+        // A long title takes the place of the excerpt.
+        let long = (title.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: w + 4, height: 100)).height ?? 0) > 24
+        title.frame = NSRect(x: x - 2, y: long ? 10 : 12, width: w + 4, height: long ? 36 : 18)
+        excerpt.isHidden = long || excerpt.stringValue.isEmpty
+        excerpt.frame = NSRect(x: x - 2, y: 31, width: w + 4, height: 16)
+        let y: CGFloat = excerpt.isHidden && !long ? 34 : 51, tw = ceil(time.cell?.cellSize.width ?? 0) + 4
+        let mark: CGFloat = agent.isHidden ? 0 : 11
         agent.frame = CGRect(x: x, y: y + 4.5, width: 6, height: 6); agent.cornerRadius = 3
-        meta.frame = NSRect(x: x - 2 + (hasAgent ? 12 : 0), y: y, width: w - (hasAgent ? 12 : 0), height: 15)
-        dot.frame = CGRect(x: 10, y: 16, width: 6, height: 6); dot.cornerRadius = 3
+        meta.frame = NSRect(x: x - 2 + mark, y: y, width: w - mark - tw - 4, height: 15)
+        time.frame = NSRect(x: bounds.width - 18 - tw + 2, y: y, width: tw, height: 15)
+        dot.frame = CGRect(x: 9, y: cover.midY - 3, width: 6, height: 6); dot.cornerRadius = 3
+    }
+}
+
+/// What an empty list says: what belongs here and how it gets here.
+struct EmptyNote: View {
+    struct Note { let symbol: String, title: String, text: String, button: (String, () -> Void)?
+        init(_ symbol: String, _ title: String, _ text: String, button: (String, () -> Void)? = nil) { self.symbol = symbol; self.title = title; self.text = text; self.button = button }
+    }
+    let model: AppModel
+    let note: Note?
+    // Nearly always empty: then it follows nothing.
+    var body: some View { if let note { Words(model: model, note: note) } }
+
+    private struct Words: View {
+        @ObservedObject var model: AppModel
+        let note: Note
+        var body: some View {
+            let theme = model.theme
+            VStack(spacing: 0) {
+                Image(systemName: note.symbol).font(.system(size: 22, weight: .light)).foregroundStyle(Color(hex: theme.accent))
+                    .frame(width: 60, height: 60).background(Color(hex: theme.accent).opacity(0.10), in: .circle)
+                Text(note.title).font(Font(theme.titleFont(17, model.prefs.type))).foregroundStyle(Color(hex: theme.text)).padding(.top, 16)
+                Text(note.text).font(.system(size: 12.5)).lineSpacing(4).foregroundStyle(Color(hex: theme.text2)).multilineTextAlignment(.center).padding(.top, 6)
+                if let b = note.button { Button(b.0, action: b.1).buttonStyle(.link).font(.system(size: 12.5)).tint(Color(hex: theme.accent)).padding(.top, 12) }
+            }
+            .frame(maxWidth: 220).frame(maxWidth: .infinity).padding(.horizontal, 16)
+            .accessibilityElement(children: .contain)
+        }
     }
 }

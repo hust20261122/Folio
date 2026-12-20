@@ -73,7 +73,9 @@ enum MainMenu {
         ])
         _ = menu("前往", [
             cmd("后退", #selector(AppDelegate.goBack), "[", symbol: "chevron.backward"),
-            cmd("前进", #selector(AppDelegate.goForward), "]", symbol: "chevron.forward"),
+            cmd("前进", #selector(AppDelegate.goForward), "]", symbol: "chevron.forward"), sep(),
+            cmd("今日", #selector(AppDelegate.goHome), "h", [.command, .shift], symbol: "sun.horizon"),
+            cmd("同项目的下一篇", #selector(AppDelegate.goNext), "\u{F701}", [.command, .option], symbol: "arrow.down.doc"),
         ])
         NSApp.windowsMenu = menu("窗口", [
             std("最小化", #selector(NSWindow.performMiniaturize(_:)), "m"), std("缩放", #selector(NSWindow.performZoom(_:))),

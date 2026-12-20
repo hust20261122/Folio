@@ -8,7 +8,9 @@ final class AppModel: ObservableObject {
     static let shared = AppModel()
 
     @Published private(set) var snapshot = Snapshot()
-    @Published var collection: Shelf { didSet { if collection != oldValue { store.change { $0.collection = collection } } } }
+    @Published private(set) var collection = Shelf.today
+    /// The 今日 page is in front of the reader. (With `collection == .today` alone, a document opened from it is.)
+    @Published private(set) var isHome = false
     @Published var kind: DocKind?
     @Published var sort: SortOrder { didSet { store.change { $0.sort = sort } } }
     @Published private(set) var current: Doc?
@@ -21,6 +23,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var ignored: [String]
     @Published var expanded: Set<String> { didSet { store.change { $0.expanded = expanded } } }
     @Published private(set) var unread: Set<String> = []
+    @Published private(set) var tints: [String: Int]
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
     @Published var findIndex = 0
@@ -30,17 +33,26 @@ final class AppModel: ObservableObject {
     let store = StateStore()
     let home = ProcessInfo.processInfo.environment["FOLIO_HOME"] ?? NSHomeDirectory()
     private(set) var keys: [String: SearchKey] = [:]
+    private var titles: [String: String] = [:]
+    /// What the reader pane really shows.
+    var reading: Doc? { isHome ? nil : current }
 
     private let indexer: Indexer
     private var history: [String] = [], cursor = -1
     private var loadToken = 0
+    private let keyQueue = DispatchQueue(label: "folio.keys", qos: .userInitiated)
+    /// The document the page already holds although nobody has opened it yet.
+    private var prepared: (doc: Doc, at: Date, shown: Bool)?
+    /// Whether the page shows `current`; `onPageReady` tells when it does.
+    private(set) var pageReady = true
+    var onPageReady: (() -> Void)?
     private var strays: [String: Doc?] = [:]
     private var outsideWatcher: Watcher?
     private var appearance: NSKeyValueObservation?
 
     private init() {
         let s = store.state
-        prefs = s.prefs; collection = s.collection; sort = s.sort
+        prefs = s.prefs; sort = s.sort; tints = s.tints
         favorites = s.favorites; hiddenAgents = s.hiddenAgents; tags = s.tags; ignored = s.ignored; expanded = s.expanded
         let firstRoots = store.isFirstRun ? [home + "/Documents"] : s.roots
         roots = firstRoots
@@ -49,7 +61,13 @@ final class AppModel: ObservableObject {
                           cacheURL: StateStore.directory.appendingPathComponent("library.plist"))
         if store.isFirstRun { store.change { $0.roots = firstRoots }; expanded = [home + "/Documents"] }
 
-        reader.onScroll = { [weak self] path, p in self?.store.change { $0.positions[path] = p } }
+        // A page that was only prepared has not been read.
+        reader.onScroll = { [weak self] path, p in if let self, self.current?.path == path { self.store.change { $0.positions[path] = p } } }
+        reader.onShown = { [weak self] path in
+            guard let self else { return }
+            if self.current?.path == path { self.pageReady = true; self.onPageReady?() } else if self.prepared?.doc.path == path { self.prepared?.shown = true }
+        }
+        reader.onOpen = { [weak self] in self?.open(path: $0) }
         reader.onLink = { [weak self] in self?.follow($0) }
         reader.onFind = { [weak self] i, n in self?.findIndex = i; self?.findTotal = n }
         reader.resolveWiki = { [weak self] names, dir in
@@ -73,7 +91,7 @@ final class AppModel: ObservableObject {
         }
         indexer.start()
         // The guide ships with the app, so the first window has something to read before any scan is done.
-        if store.isFirstRun { openInitial() }
+        if store.isFirstRun { open(path: AppModel.guide, record: false) } else if current == nil { showHome() }
     }
 
     private func receive(_ s: Snapshot) {
@@ -81,27 +99,88 @@ final class AppModel: ObservableObject {
         var next: [String: SearchKey] = [:], missing: [Doc] = []
         next.reserveCapacity(s.docs.count)
         for d in s.docs { if old[d.path] == d, let k = keys[d.path] { next[d.path] = k } else { missing.append(d) } }
-        if missing.count <= 200 { missing.forEach { next[$0.path] = SearchKey($0) } } else {
-            // Pinyin for thousands of titles takes a moment: not on the main thread.
+        if !missing.isEmpty {
+            // Pinyin takes a moment, the very first title most of all: not on the main thread. One after the other, so the latest wins.
             let todo = missing
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            for d in todo { if let k = keys[d.path] { next[d.path] = k } }
+            keyQueue.async { [weak self] in
                 let made = todo.map { ($0.path, SearchKey($0)) }
-                DispatchQueue.main.async { [weak self] in self?.keys.merge(made) { current, _ in current } }
+                DispatchQueue.main.async { [weak self] in self?.keys.merge(made) { _, new in new } }
             }
         }
         keys = next
+        titles = Dictionary(uniqueKeysWithValues: s.projects.map { ($0.path, $0.title) })
+        if s.isComplete { giveTints(s.projects) }
         snapshot = s
         if let c = current, let d = s.docs.first(where: { $0.path == c.path }), d != c { current = d }
         refreshUnread()
-        if current == nil, s.isComplete { openInitial() }
+        prepare()
     }
 
-    private func openInitial() {
-        if store.isFirstRun && history.isEmpty { open(path: AppModel.guide, record: false); return }
-        if let p = store.state.lastDocument, FileManager.default.fileExists(atPath: p) { open(path: p) }
-        else if let first = docs(in: collection).first ?? snapshot.docs.first { open(first) }
-        else { open(path: AppModel.guide, record: false) }
+    /// Every project keeps the colour it got first, and neighbours differ for as long as there are colours.
+    private func giveTints(_ projects: [Project]) {
+        let new = projects.filter { tints[$0.path] == nil }
+        guard !new.isEmpty else { return }
+        var used = Array(repeating: 0, count: Tint.all.count), next = tints
+        for p in projects { if let t = next[p.path], used.indices.contains(t) { used[t] += 1 } }
+        for p in new { let t = used.firstIndex(of: used.min()!)!; used[t] += 1; next[p.path] = t }
+        tints = next
+        store.change { $0.tints = next }
     }
+    func tint(path: String?) -> Tint { path.flatMap { tints[$0] }.flatMap { Tint.all.indices.contains($0) ? Tint.all[$0] : nil } ?? .none }
+    func tint(_ d: Doc) -> Tint { tint(path: d.projectPath) }
+    func setTint(_ i: Int, for path: String) { tints[path] = i; store.change { $0.tints = tints } }
+
+    func projectTitle(_ d: Doc) -> String? { d.projectPath.flatMap { titles[$0] } ?? d.project }
+    func progress(_ d: Doc) -> Double { store.state.positions[d.path]?.progress ?? 0 }
+
+    // MARK: Home and shelves
+
+    func showHome(record: Bool = true) {
+        if record, !isHome { remember("") }
+        if collection != .today { collection = .today }
+        isHome = true
+        prepare()
+    }
+
+    /// What to go on with. Something left half-way is worth more than something merely recent.
+    var resume: Doc? {
+        let read = docs(in: .recent).filter { $0.path != AppModel.guide }
+        return read.prefix(12).first { let p = progress($0); return p > 0.03 && p < 0.96 } ?? read.first
+    }
+
+    /// After launch the page behind 今日 is empty. It gets the document one will most likely go on with, so that a click only has to uncover it.
+    private func prepare() {
+        guard isHome, current == nil, let d = resume, prepared?.doc != d else { return }
+        load(d) { [weak self] source in
+            guard let self, self.isHome, self.current == nil else { return }
+            self.prepared = (d, Date(), false)
+            var r = self.request(d, source)
+            r.position = self.store.state.positions[d.path]
+            self.reader.show(r)
+        }
+    }
+
+    func choose(_ s: Shelf) {
+        if s == .today { showHome(); return }
+        if collection != s { collection = s }
+        if let only = onlyDoc(in: s) { open(only) }
+        else if isHome {
+            if let c = current { remember(c.path); isHome = false }
+            else if let p = store.state.lastDocument, FileManager.default.fileExists(atPath: p) { open(path: p) }
+            else if let first = docs(in: s).first { open(first) }
+            else { open(path: AppModel.guide) }
+        }
+    }
+
+    /// A project or folder with a single document needs no list: the document itself is shown.
+    func onlyDoc(in s: Shelf) -> Doc? {
+        switch s {
+        case .project, .folder: let found = docs(in: s); return found.count == 1 ? found[0] : nil
+        default: return nil
+        }
+    }
+    var needsList: Bool { collection != .today && onlyDoc(in: collection) == nil }
 
     static var guide: String {
         if let r = Bundle.main.resourceURL?.appendingPathComponent("guide/welcome.md"), FileManager.default.fileExists(atPath: r.path) { return (r.path as NSString).standardizingPath }
@@ -113,7 +192,7 @@ final class AppModel: ObservableObject {
     func docs(in c: Shelf) -> [Doc] {
         let all = snapshot.docs
         switch c {
-        case .all: return all
+        case .today, .all: return all
         case .unread: return all.filter { unread.contains($0.path) }
         case .recent:
             let byPath = Dictionary(uniqueKeysWithValues: all.map { ($0.path, $0) })
@@ -122,19 +201,20 @@ final class AppModel: ObservableObject {
             let wanted = Set(favorites), inside = all.filter { wanted.contains($0.path) }
             return inside + wanted.subtracting(inside.map(\.path)).compactMap(stray).sorted { $0.modified > $1.modified }
         case .agent(let a): return all.filter { $0.agent == a }
-        case .project(let a, let p): return all.filter { $0.agent == a && $0.projectPath == p }
+        case .project(let p, let a): return all.filter { $0.projectPath == p && (a == nil || $0.agent == a) }
         case .folder(let f): return all.filter { $0.path.hasPrefix(f + "/") }
         }
     }
 
     func title(of c: Shelf) -> String {
         switch c {
+        case .today: "今日"
         case .all: "全部文档"
         case .unread: "新产出"
         case .recent: "最近阅读"
         case .favorites: "收藏"
         case .agent(let a): Agent.find(a)?.name ?? a
-        case .project(_, let p): (p as NSString).lastPathComponent
+        case .project(let p, _): titles[p] ?? (p as NSString).lastPathComponent
         case .folder(let f): FileManager.default.displayName(atPath: f)
         }
     }
@@ -164,22 +244,26 @@ final class AppModel: ObservableObject {
     // MARK: Opening
 
     func open(_ doc: Doc, record: Bool = true, query: String? = nil, line: Int? = nil, hash: String? = nil) {
-        if doc.path == current?.path, query == nil, line == nil {
+        let loaded = doc.path == current?.path && query == nil && line == nil
+        if loaded, !isHome {
             if let hash, !hash.isEmpty { reader.jump(hash) }
             return
         }
-        if record {
-            if cursor < history.count - 1 { history.removeSubrange((cursor + 1)...) }
-            if history.last != doc.path { history.append(doc.path) }
-            if history.count > 200 { history.removeFirst() }
-            cursor = history.count - 1
-        }
-        canGoBack = cursor > 0
-        canGoForward = cursor < history.count - 1
-        current = doc
+        if record { remember(doc.path) }
+        let ready = prepared.flatMap { $0.doc == doc && query == nil && line == nil ? $0 : nil }
+        prepared = nil
+        if !loaded { pageReady = ready?.shown == true; current = doc }
+        if isHome { isHome = false }
         store.change { $0.opened[doc.path] = Date(); $0.seen[doc.path] = Date(); $0.lastDocument = doc.path }
         unread.remove(doc.path)
+        if loaded { if let hash, !hash.isEmpty { reader.jump(hash) }; return }
         watchOutside(doc)
+        if let ready {
+            if let hash, !hash.isEmpty { reader.jump(hash) }
+            // "12 分钟前" in its first line may have grown old.
+            if Date().timeIntervalSince(ready.at) > 60 { reloadCurrent() }
+            return
+        }
         load(doc) { [weak self] source in
             guard let self else { return }
             var r = self.request(doc, source)
@@ -188,6 +272,16 @@ final class AppModel: ObservableObject {
             self.reader.show(r)
         }
     }
+
+    /// Adds a step to the history; "" is the 今日 page.
+    private func remember(_ path: String) {
+        if cursor < history.count - 1 { history.removeSubrange((cursor + 1)...) }
+        if history.last != path { history.append(path) }
+        if history.count > 200 { history.removeFirst() }
+        cursor = history.count - 1
+        refreshSteps()
+    }
+    private func refreshSteps() { canGoBack = cursor > 0; canGoForward = cursor < history.count - 1 }
 
     func open(path: String, record: Bool = true, hash: String? = nil) {
         let path = (path as NSString).standardizingPath
@@ -200,6 +294,9 @@ final class AppModel: ObservableObject {
     /// Same as `outside`, remembered: shelves ask for these on every redraw.
     private func stray(_ path: String) -> Doc? {
         if let known = strays[path] { return known }
+        // Until the library has been read, everything would look like a stray. Reading files here, on the main thread,
+        // would also keep the window from opening while macOS asks for access to 文稿.
+        guard snapshot.isComplete else { return nil }
         let d = outside(path)
         strays[path] = .some(d)
         return d
@@ -239,19 +336,32 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func request(_ doc: Doc, _ source: String) -> RenderRequest {
+    func request(_ doc: Doc, _ source: String) -> RenderRequest {
         var r = RenderRequest(path: doc.path, title: (doc.fileName as NSString).deletingPathExtension, source: source)
         if let a = Agent.find(doc.agent) { r.agentName = a.name; r.agentColor = a.color }
-        r.project = doc.project
+        r.project = projectTitle(doc)
+        r.kind = doc.kind == .document ? nil : doc.kind.name
+        r.next = next(after: doc).map { .init(path: $0.path, title: $0.title, label: doc.projectPath == nil ? "同文件夹的下一篇" : "同项目的下一篇") }
         r.modified = doc.path == AppModel.guide ? nil : doc.modified
         return r
     }
 
+    /// What to read after this: something new from the same project, else the next older one, else one never opened.
+    func next(after doc: Doc) -> Doc? {
+        guard doc.path != AppModel.guide else { return nil }
+        // An agent's notes to itself follow each other, not the documents meant for people.
+        let all = snapshot.docs.filter { ($0.kind == .memory) == (doc.kind == .memory) }.filter { doc.projectPath == nil ? $0.projectPath == nil && $0.directory == doc.directory : $0.projectPath == doc.projectPath }
+        let others = all.filter { $0.path != doc.path }
+        if let new = others.first(where: { unread.contains($0.path) }) { return new }
+        if let i = all.firstIndex(where: { $0.path == doc.path }), i + 1 < all.count { return all[i + 1] }
+        return others.first { store.state.opened[$0.path] == nil }
+    }
+    func openNext() { if let d = reading.flatMap(next) { open(d) } }
+
     private func reloadCurrent() {
         guard let c = current, FileManager.default.fileExists(atPath: c.path) else { return }
         if !snapshot.docs.contains(where: { $0.path == c.path }), let fresh = outside(c.path) { current = fresh; strays[c.path] = fresh }
-        store.change { $0.seen[c.path] = Date() }
-        unread.remove(c.path)
+        if !isHome { store.change { $0.seen[c.path] = Date() }; unread.remove(c.path) }
         load(c) { [weak self] source in
             guard let self, let doc = self.current, doc.path == c.path else { return }
             self.reader.update(self.request(doc, source))
@@ -262,7 +372,8 @@ final class AppModel: ObservableObject {
         let next = cursor + step
         guard history.indices.contains(next) else { return }
         cursor = next
-        open(path: history[next], record: false)
+        refreshSteps()
+        if history[next].isEmpty { showHome(record: false) } else { open(path: history[next], record: false) }
     }
 
     private func follow(_ link: WebReader.Link) {
@@ -298,12 +409,12 @@ final class AppModel: ObservableObject {
         indexer.update(config: LibraryConfig(home: home, roots: roots, hiddenAgents: hiddenAgents, tags: tags, ignored: ignored))
     }
     func addRoot(_ path: String) {
-        guard !roots.contains(path) else { collection = .folder(path); return }
-        roots.append(path); expanded.insert(path); applyLibrary(); collection = .folder(path)
+        if !roots.contains(path) { roots.append(path); expanded.insert(path); applyLibrary() }
+        choose(.folder(path))
     }
     func removeRoot(_ path: String) {
         roots.removeAll { $0 == path }
-        if case .folder(let f) = collection, f == path || f.hasPrefix(path + "/") { collection = .all }
+        if case .folder(let f) = collection, f == path || f.hasPrefix(path + "/") { choose(.today) }
         applyLibrary()
     }
     func setAgent(_ id: String, hidden: Bool) { if hidden { hiddenAgents.insert(id) } else { hiddenAgents.remove(id) }; applyLibrary() }

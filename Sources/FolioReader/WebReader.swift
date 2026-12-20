@@ -12,14 +12,19 @@ public struct RenderRequest {
     public var path: String
     public var title: String
     public var source: String
-    public var agentName: String?, agentColor: UInt32?, project: String?
+    public var agentName: String?, agentColor: UInt32?, project: String?, kind: String?
+    /// Offered at the end of the page.
+    public var next: Next?
+    public struct Next { public let path: String, title: String, label: String
+        public init(path: String, title: String, label: String) { self.path = path; self.title = title; self.label = label }
+    }
     public var modified: Date?
     public var position: ReadingPosition?
     public var query: String?, line: Int?, hash: String?
     public init(path: String, title: String, source: String) { self.path = path; self.title = title; self.source = source }
 }
 
-public struct RenderStats { public let milliseconds: Double, parse: Double, blocks: Int, words: Int, minutes: Int }
+public struct RenderStats { public let milliseconds: Double, first: Double, parse: Double, blocks: Int, words: Int, minutes: Int }
 
 /// The one long-lived web view every document is shown in.
 @MainActor
@@ -28,11 +33,14 @@ public final class WebReader: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
 
     public let webView: ReaderWebView
     public var onRendered: ((String, RenderStats) -> Void)?
+    /// The first screens are there; a long document is still being completed.
+    public var onShown: ((String) -> Void)?
     public var onScroll: ((String, ReadingPosition) -> Void)?
     public var onLink: ((Link) -> Void)?
     public var onFind: ((_ index: Int, _ total: Int) -> Void)?
     public var onOutline: ((Int) -> Void)?
     public var onEscape: (() -> Void)?
+    public var onOpen: ((String) -> Void)?
     public var resolveWiki: (([String], String) -> [String: Bool])?
 
     private let scheme: AssetScheme
@@ -101,6 +109,7 @@ public final class WebReader: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         var byline: [String: Any] = [:]
         if let a = r.agentName { byline["agent"] = a; byline["color"] = Theme.css(r.agentColor ?? 0x888888) }
         if let p = r.project { byline["project"] = p }
+        if let k = r.kind { byline["kind"] = k }
         if let m = r.modified {
             byline["modified"] = RelativeDate.string(m)
             byline["modifiedFull"] = m.formatted(date: .long, time: .shortened)
@@ -110,6 +119,7 @@ public final class WebReader: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             "byline": byline, "breaks": breaks, "remoteImages": scheme.allowRemoteImages,
             "version": Int(r.modified?.timeIntervalSince1970 ?? 0),
         ]
+        if let n = r.next { p["next"] = ["path": n.path, "title": n.title, "label": n.label] }
         if let s = r.position { p["scroll"] = ["i": s.block, "dy": s.offset] }
         if let q = r.query { p["query"] = q }
         if let l = r.line { p["line"] = l }
@@ -122,8 +132,8 @@ public final class WebReader: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     public func setStyle(theme: Theme, type: Typography, outline: Bool) {
         webView.underPageBackgroundColor = Theme.color(theme.bg)
         style = [
-            "theme": theme.id, "dark": theme.isDark, "serif": type.face == .serif, "outline": outline ? "auto" : "hidden",
-            "vars": theme.variables.merging(type.variables) { $1 },
+            "theme": theme.id, "dark": theme.isDark, "serif": type.bodySerif(in: theme), "serifHead": type.headSerif(in: theme), "outline": outline ? "auto" : "hidden",
+            "vars": theme.variables.merging(type.variables(for: theme)) { $1 },
         ]
         if ready { call("folio.setStyle(s)", ["s": style]) }
     }
@@ -158,8 +168,9 @@ public final class WebReader: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             let jobs = queued
             queued = []
             jobs.forEach { $0() }
+        case "shown": onShown?(str("path"))
         case "rendered":
-            onRendered?(str("path"), RenderStats(milliseconds: num("ms"), parse: num("parse"), blocks: Int(num("blocks")), words: Int(num("total")), minutes: Int(num("minutes"))))
+            onRendered?(str("path"), RenderStats(milliseconds: num("ms"), first: num("first"), parse: num("parse"), blocks: Int(num("blocks")), words: Int(num("total")), minutes: Int(num("minutes"))))
         case "scroll": onScroll?(str("path"), ReadingPosition(block: Int(num("i")), offset: num("dy"), progress: num("progress")))
         case "link":
             let new = m["newWindow"] as? Bool ?? false
@@ -171,6 +182,7 @@ public final class WebReader: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         case "find": onFind?(Int(num("index")), Int(num("total")))
         case "outline": onOutline?(Int(num("count")))
         case "escape": onEscape?()
+        case "open": onOpen?(str("path"))
         default: break
         }
         replyHandler(reply, nil)

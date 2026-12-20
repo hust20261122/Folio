@@ -14,17 +14,25 @@ struct SidebarView: View {
                 LazyVStack(alignment: .leading, spacing: 1) {
                     ForEach(rows) { row in
                         if row.isHeader {
-                            Text(row.title).font(.system(size: 11, weight: .semibold)).foregroundStyle(Color(hex: theme.text3))
-                                .padding(.leading, 8).padding(.top, 16).padding(.bottom, 4)
-                                .accessibilityAddTraits(.isHeader)
+                            Button { toggle(row) } label: {
+                                HStack(spacing: 5) {
+                                    Text(row.title).font(.system(size: 11, weight: .semibold))
+                                    Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).rotationEffect(.degrees(row.open ? 90 : 0)).opacity(row.open ? 0 : 1)
+                                    Spacer(minLength: 0)
+                                }
+                                .foregroundStyle(Color(hex: theme.text3)).padding(.leading, 10).padding(.top, 18).padding(.bottom, 5).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(.isHeader).accessibilityHint(row.open ? "收起" : "展开")
                         } else {
-                            SidebarRowView(row: row, theme: theme, selected: row.shelf == model.collection,
+                            SidebarRowView(row: row, theme: theme, selected: row.shelf != nil && row.shelf == model.collection,
                                            select: { select(row) }, toggle: { toggle(row) })
+                                .equatable()
                                 .contextMenu { menu(row) }
                         }
                     }
                     if model.roots.isEmpty {
-                        Text("还没有目录").font(.system(size: 12)).foregroundStyle(Color(hex: theme.text3)).padding(.leading, 28).padding(.vertical, 4)
+                        Text("把文件夹拖进来").font(.system(size: 12)).foregroundStyle(Color(hex: theme.text3)).padding(.leading, 10).padding(.vertical, 4)
                     }
                 }
                 .padding(.horizontal, 10).padding(.bottom, 8)
@@ -42,27 +50,45 @@ struct SidebarView: View {
                 Spacer()
                 if !model.snapshot.isComplete { ProgressView().controlSize(.mini) }
             }
-            .padding(.horizontal, 18).padding(.vertical, 12)
+            .padding(.horizontal, 20).padding(.top, 16).padding(.bottom, 14)
+            .background { LinearGradient(stops: [.init(color: Color(hex: theme.side).opacity(0), location: 0), .init(color: Color(hex: theme.side), location: 0.3)], startPoint: .top, endPoint: .bottom) }
         }
+        .background(Color(hex: theme.side).opacity(0.72).ignoresSafeArea())
     }
 
     // MARK: Rows
 
     private var rows: [SidebarRow] {
         var out = [
-            SidebarRow(title: "全部文档", icon: .symbol("tray.full"), shelf: .all, count: model.snapshot.docs.count),
+            SidebarRow(title: "今日", icon: .symbol("sun.horizon"), shelf: .today),
             SidebarRow(title: "新产出", icon: .symbol("sparkles"), shelf: .unread, count: model.unread.count, strong: true),
+            SidebarRow(title: "全部文档", icon: .symbol("square.stack"), shelf: .all, count: model.snapshot.docs.count),
             SidebarRow(title: "最近阅读", icon: .symbol("clock"), shelf: .recent),
             SidebarRow(title: "收藏", icon: .symbol("star"), shelf: .favorites, count: model.favorites.isEmpty ? 0 : model.docs(in: .favorites).count),
         ]
-        if !model.snapshot.agents.isEmpty { out.append(SidebarRow(header: "Agents")) }
-        for g in model.snapshot.agents {
+        // Sections start open; closing one is what gets remembered.
+        func section(_ title: String) -> Bool {
+            let open = !model.expanded.contains("closed:" + title)
+            out.append(SidebarRow(header: title, open: open))
+            return open
+        }
+        let projects = model.snapshot.projects
+        if !projects.isEmpty, section("项目") {
+            var fresh: [String: Int] = [:]
+            for d in model.snapshot.docs where model.unread.contains(d.path) { if let p = d.projectPath { fresh[p, default: 0] += 1 } }
+            let all = model.expanded.contains("projects:all") || projects.count <= 12
+            out += (all ? projects[...] : projects.prefix(10)).map {
+                SidebarRow(title: $0.title, icon: .tile(model.tint(path: $0.path)), shelf: .project(path: $0.path, agent: nil), count: fresh[$0.path] ?? 0, strong: true, path: $0.path)
+            }
+            if !all { out.append(SidebarRow(more: "其余 \(projects.count - 10) 个项目", branch: "projects:all")) }
+        }
+        if !model.snapshot.agents.isEmpty, section("来源") { for g in model.snapshot.agents {
             let key = "agent:" + g.id, open = model.expanded.contains(key)
             out.append(SidebarRow(title: g.agent.name, icon: .agent(g.agent), shelf: .agent(g.id), count: g.count, branch: g.projects.isEmpty ? nil : key, open: open))
             guard open else { continue }
-            out += g.projects.map { SidebarRow(title: $0.name, icon: .symbol("folder"), shelf: .project(agent: g.id, path: $0.path), count: $0.count, depth: 1, path: $0.path) }
-        }
-        out.append(SidebarRow(header: "目录"))
+            out += g.projects.map { SidebarRow(title: $0.name, icon: .symbol("folder"), shelf: .project(path: $0.path, agent: g.id), count: $0.count, depth: 1, path: $0.path) }
+        } }
+        guard section("文件夹") else { return out }
         func walk(_ n: FolderNode, _ depth: Int) {
             let open = model.expanded.contains(n.path)
             let icon = Agent.find(model.tags[n.path]).map(SidebarRow.Icon.agent) ?? .symbol(depth == 0 ? "folder.fill" : "folder")
@@ -75,16 +101,16 @@ struct SidebarView: View {
 
     private func select(_ row: SidebarRow) {
         focused = true
-        if let s = row.shelf, s != model.collection { model.collection = s }
+        if let s = row.shelf { model.choose(s) } else { toggle(row) }
     }
     private func toggle(_ row: SidebarRow) {
         guard let key = row.branch else { return }
         withAnimation(.snappy(duration: 0.18)) {
-            if row.open { model.expanded.remove(key) } else { model.expanded.insert(key) }
+            if model.expanded.contains(key) { model.expanded.remove(key) } else { model.expanded.insert(key) }
         }
     }
     private func move(_ d: MoveCommandDirection, _ rows: [SidebarRow], _ proxy: ScrollViewProxy) {
-        let all = rows.filter { !$0.isHeader }
+        let all = rows.filter { !$0.isHeader && $0.shelf != nil }
         guard let i = all.firstIndex(where: { $0.shelf == model.collection }) else { if let f = all.first { select(f) }; return }
         func go(_ r: SidebarRow) { select(r); proxy.scrollTo(r.id) }
         switch d {
@@ -101,7 +127,15 @@ struct SidebarView: View {
         switch row.shelf {
         case .unread: Button("全部标记为已读") { model.markAllRead(model.docs(in: .unread)) }.disabled(model.unread.isEmpty)
         case .agent(let id): Button("在侧栏中隐藏 \(row.title) 的用户目录") { model.setAgent(id, hidden: true) }
-        case .project(_, let path): reveal(path)
+        case .project(let path, nil):
+            reveal(path)
+            Button("全部标记为已读") { model.markAllRead(model.docs(in: .project(path: path, agent: nil))) }.disabled(row.count == 0)
+            Menu("颜色") {
+                ForEach(Tint.all.indices, id: \.self) { i in
+                    Toggle(Tint.names[i], isOn: Binding(get: { model.tint(path: path) == Tint.all[i] }, set: { _ in model.setTint(i, for: path) }))
+                }
+            }
+        case .project(let path, _): reveal(path)
         case .folder(let path):
             reveal(path)
             Menu("标记为产自") {
@@ -120,8 +154,8 @@ struct SidebarView: View {
     }
 }
 
-struct SidebarRow: Identifiable {
-    enum Icon { case symbol(String), agent(Agent) }
+struct SidebarRow: Identifiable, Equatable {
+    enum Icon: Equatable { case symbol(String), agent(Agent), tile(Tint) }
     let id: String, title: String
     var isHeader = false
     var icon = Icon.symbol("")
@@ -133,7 +167,8 @@ struct SidebarRow: Identifiable {
     var open = false
     var path: String?
 
-    init(header: String) { id = "header:" + header; title = header; isHeader = true }
+    init(header: String, open: Bool) { id = "header:" + header; title = header; isHeader = true; self.open = open; branch = "closed:" + header }
+    init(more: String, branch: String) { id = branch; title = more; icon = .symbol("ellipsis"); self.branch = branch }
     init(title: String, icon: Icon, shelf: Shelf, count: Int = 0, strong: Bool = false, depth: Int = 0, branch: String? = nil, open: Bool = false, path: String? = nil) {
         id = "\(shelf)"
         self.title = title; self.icon = icon; self.shelf = shelf; self.count = count; self.strong = strong
@@ -141,39 +176,45 @@ struct SidebarRow: Identifiable {
     }
 }
 
-private struct SidebarRowView: View {
+/// The sidebar is worked out anew whenever anything in the app changes; only rows that came out different are drawn again.
+private struct SidebarRowView: View, Equatable {
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.theme == b.theme && a.selected == b.selected }
     let row: SidebarRow, theme: Theme, selected: Bool
     let select: () -> Void, toggle: () -> Void
 
     var body: some View {
         let inset = CGFloat(row.depth) * 14
-        HStack(spacing: 8) {
+        // Rows of the two trees leave room for their disclosure arrow.
+        let tree = switch row.shelf { case .agent, .folder: true; case .project(_, let a): a != nil; default: false }
+        HStack(spacing: 9) {
             Group {
                 switch row.icon {
                 case .agent(let a): AgentGlyph(agent: a, size: 14)
+                case .tile(let t): ProjectTile(title: row.title, tint: t, theme: theme, size: 20)
                 case .symbol(let s): Image(systemName: s).font(.system(size: 14)).foregroundStyle(Color(hex: selected ? theme.accent : theme.text2))
                 }
             }
             .frame(width: 20)
             Text(row.title).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundStyle(Color(hex: theme.text))
-                .lineLimit(1).truncationMode(.middle)
+                .lineLimit(1).truncationMode(tree ? .middle : .tail)
             Spacer(minLength: 4)
             if row.count > 0 {
                 Text("\(row.count)").font(.system(size: 11, weight: row.strong ? .semibold : .regular)).monospacedDigit()
                     .foregroundStyle(Color(hex: row.strong ? theme.accent : theme.text3))
             }
         }
-        .padding(.leading, 18 + inset).padding(.trailing, 10)
-        .frame(height: 30)
+        .padding(.leading, (tree ? 18 : 10) + inset).padding(.trailing, 10)
+        .frame(height: 32)
         .background(selected ? Color(hex: theme.accent).opacity(theme.isDark ? 0.20 : 0.12) : .clear, in: .rect(cornerRadius: 9))
         .contentShape(Rectangle())
         .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in if !selected { select() } })
+        .simultaneousGesture(TapGesture().onEnded { if selected { select() } })
         .simultaneousGesture(TapGesture(count: 2).onEnded(toggle))
         .overlay(alignment: .leading) {
-            if row.branch != nil {
+            if row.branch != nil, row.shelf != nil {
                 Button(action: toggle) {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(Color(hex: theme.text3))
-                        .rotationEffect(.degrees(row.open ? 90 : 0)).frame(width: 18, height: 30).contentShape(Rectangle())
+                        .rotationEffect(.degrees(row.open ? 90 : 0)).frame(width: 18, height: 32).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).padding(.leading, 2 + inset)
                 .accessibilityLabel(row.open ? "收起" : "展开")

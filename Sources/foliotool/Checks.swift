@@ -12,9 +12,46 @@ enum Checks {
     }
 
     static func run() -> Bool {
-        dialect(); heads(); library()
+        dialect(); heads(); projects(); typography(); library()
         print(failures == 0 ? "✓ \(count) checks passed" : "\(failures) of \(count) checks failed")
         return failures == 0
+    }
+
+    // MARK: Projects and type
+
+    static func projects() {
+        let names = ["DualPDF：双栏阅读器": "DualPDF", "星火守卫 · Emberguard —— 设计文档": "星火守卫", "Folio": "Folio", "# Moinitor - a monitor": "Moinitor", "语音 → 知识库": "语音 → 知识库"]
+        for (title, want) in names { expect(Project.name(from: title) == want, "project name of \(title)", Project.name(from: title) ?? "nil") }
+        for title in ["README", "这是一个用来说明整个项目来龙去脉的很长的标题", "·"] { expect(Project.name(from: title) == nil, "no project name in \(title)") }
+
+        func doc(_ path: String, _ title: String, _ age: Double, _ kind: DocKind, _ project: String?) -> Doc {
+            Doc(path: path, title: title, excerpt: "", modified: Date(timeIntervalSince1970: 1e9 - age), created: .distantPast, size: 1, kind: kind, agent: nil,
+                project: project.map { ($0 as NSString).lastPathComponent }, projectPath: project)
+        }
+        let all = Project.all(in: [
+            doc("/b/plan.md", "计划", 1, .plan, "/b"), doc("/a/README.md", "甲：说明", 2, .readme, "/a"), doc("/c.md", "散篇", 3, .document, nil),
+            doc("/b/sub/README.md", "子目录", 4, .readme, "/b"), doc("/a/x.md", "x", 5, .document, "/a"),
+        ])
+        expect(all.map(\.path) == ["/b", "/a"], "projects by last change", "\(all.map(\.path))")
+        expect(all.map(\.title) == ["b", "甲"], "a project is called what its own README says", "\(all.map(\.title))")
+        expect(all.map(\.count) == [2, 2], "documents per project")
+    }
+
+    static func typography() {
+        func read(_ s: String) -> Typography { try! JSONDecoder().decode(Typography.self, from: Data(s.utf8)) }
+        let old = read(#"{"face":"sans","size":18,"lineHeight":1.8,"measure":760,"codeFont":"Menlo"}"#)
+        expect(old.face == .auto && old.size == 18 && old.measure == 760 && old.codeFont == "Menlo", "the old default face becomes 随主题, the rest stays")
+        expect(read(#"{"face":"serif"}"#).face == .serif, "a chosen Songti stays chosen")
+        for f in Typography.Face.allCases {
+            var t = Typography(); t.face = f
+            let back = try! JSONDecoder().decode(Typography.self, from: JSONEncoder().encode(t))
+            expect(back == t, "\(f) survives saving")
+        }
+        for t in Theme.all {
+            expect(Typography().bodySerif(in: t) == t.bodySerif, "\(t.name) sets its own face")
+            var fixed = Typography(); fixed.face = .serif
+            expect(fixed.bodySerif(in: t) && fixed.headSerif(in: t), "\(t.name) follows a fixed face")
+        }
     }
 
     // MARK: Dialect
