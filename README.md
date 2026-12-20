@@ -106,3 +106,7 @@ swift run foliotool page
 | highlight.js | 11.13.0 | BSD-3-Clause |
 
 许可原文在 `Resources/web/vendor/licenses/`。
+
+## 许可
+
+Folio 采用 [MIT 许可证](LICENSE)。上面的第三方组件各按自己的许可。
