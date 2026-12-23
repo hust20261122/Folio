@@ -290,8 +290,10 @@
     const v = (n) => getComputedStyle(root).getPropertyValue(n).trim();
     const dark = root.classList.contains('dark');
     return {
-      startOnLoad: false, securityLevel: 'strict', theme: 'base', fontFamily: v('--font-ui'),
-      flowchart: { curve: 'basis', padding: 14, htmlLabels: false }, sequence: { mirrorActors: false },
+      startOnLoad: false, suppressErrorRendering: true, securityLevel: 'strict', theme: 'base', fontFamily: v('--font-ui'),
+      // Colours belong to the reader's theme: half of another one on top of it left light words on light boxes.
+      secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges', 'theme', 'themeVariables', 'themeCSS', 'darkMode', 'fontFamily'],
+      flowchart: { curve: 'basis', padding: 14, minNodeWidth: 48, htmlLabels: false }, sequence: { mirrorActors: false },
       themeVariables: {
         darkMode: dark, background: v('--bg'), fontSize: '14px', fontFamily: v('--font-ui'),
         primaryColor: v('--surface'), primaryTextColor: v('--text'), primaryBorderColor: v('--text-3'),
@@ -307,7 +309,11 @@
     };
   }
 
-  async function drawMermaid(fig, token) {
+  /** A chart too wide to stay readable scrolls sideways; its edge fades out while there is more. */
+  const chartEdge = (box) => box.classList.toggle('more', box.scrollWidth - box.clientWidth - box.scrollLeft > 4);
+  const chartRoom = new ResizeObserver((entries) => entries.forEach((e) => (e.target.isConnected ? chartEdge(e.target) : chartRoom.unobserve(e.target))));
+
+  async function drawChart(fig, token) {
     if (fig._theme === root.dataset.theme) return;
     fig._theme = root.dataset.theme;
     const src = fig.dataset.src;
@@ -317,20 +323,37 @@
         window.mermaid.initialize(mermaidConfig());
         mermaidTheme = root.dataset.theme;
       }
-      const { svg } = await window.mermaid.render('mmd-' + ++mermaidSeq, src);
+      const draw = (text) => window.mermaid.render('mmd-' + ++mermaidSeq, text);
+      const { svg } = await draw(src).catch((e) => {
+        const mended = window.FolioMarkdown.mendFlowchart(src);
+        if (!mended || mended === src) throw e;
+        return draw(mended).catch(() => { throw e; });
+      });
       if (token !== renderToken) return;
       const holder = document.createElement('div');
       holder.className = 'mmd';
       holder.innerHTML = svg;
       holder.querySelectorAll('script').forEach((n) => n.remove());
+      // The name of a group goes on top of the lines that cross it.
+      holder.querySelectorAll('.cluster > .cluster-label').forEach((name) => {
+        const box = name.parentNode.querySelector('rect'), layer = name.closest('.clusters')?.parentNode.querySelector(':scope > .edgeLabels');
+        if (!box || !layer) return;
+        Object.assign(name.style, { paintOrder: 'stroke', stroke: box.style.fill || box.getAttribute('fill'), strokeWidth: '6px', strokeLinejoin: 'round' });
+        layer.append(name);
+      });
       const el = holder.querySelector('svg');
       const box = el?.viewBox?.baseVal;
-      if (el && box?.width) { el.removeAttribute('height'); el.setAttribute('width', '100%'); el.style.maxWidth = Math.round(box.width) + 'px'; }
-      keepAnchor(() => { fig.replaceChildren(holder); fig.classList.add('ready'); });
+      if (el && box?.width) { el.removeAttribute('height'); el.setAttribute('width', '100%'); el.style.maxWidth = Math.round(box.width) + 'px'; el.style.minWidth = Math.round(box.width * limits.chart) + 'px'; }
+      keepAnchor(() => { fig.replaceChildren(holder); fig.classList.remove('failed'); fig.classList.add('ready'); });
+      holder.addEventListener('scroll', () => chartEdge(holder), { passive: true });
+      chartRoom.observe(holder);
     } catch (e) {
       if (token !== renderToken) return;
-      fig.classList.add('failed');
-      fig.title = 'Mermaid 语法错误，显示源码：' + String(e?.message || e).split('\n')[0];
+      const why = String(e?.message || e).split('\n')[0], line = /\bline (\d+)/.exec(why);
+      const note = document.createElement('figcaption');
+      note.textContent = `${line ? `第 ${line[1]} 行` : ''}语法有误，这张图画不出来，下面是原文`;
+      note.title = why;
+      keepAnchor(() => { fig.querySelector('figcaption')?.remove(); fig.prepend(note); fig.classList.add('failed'); });
     }
   }
 
@@ -341,7 +364,7 @@
       if (!e.isIntersecting) continue;
       near.unobserve(e.target);
       const t = e.target;
-      if (t.matches('.mermaid')) drawMermaid(t, renderToken);
+      if (t.matches('.chart')) drawChart(t, renderToken);
       else if (t.matches('figure.code')) highlight(t, renderToken);
       else if (t.matches('.part')) t.querySelectorAll('figure.code').forEach((f) => highlight(f, renderToken));
       else math(t);
@@ -359,14 +382,14 @@
   function enhance(node, eager) {
     dress(node);
     each(node, 'figure.code', (f) => (eager ? highlight(f, renderToken) : near.observe(f)));
-    each(node, 'figure.mermaid', (f) => near.observe(f));
+    each(node, 'figure.chart', (f) => near.observe(f));
     if (eager) math(node); else each(node, '.math', (m) => near.observe(m));
   }
 
   // A long document is kept in sections of some sixty blocks. Whatever changes later (more text arriving, code
   // being coloured) then concerns one section and not a page of thousands of blocks. They have no box of their own,
   // and are only cut where no rule of reader.css looks at both neighbours: not after a heading or a rule, nor between figures.
-  const limits = { long: 400, part: 60 };
+  const limits = { long: 400, part: 60, chart: .72 };
   const glued = (a, b) => /^(?:H[1-6]|HR)$/.test(a.tagName) || (a.tagName === 'FIGURE' && b.tagName === 'FIGURE') || a === nodes[0] || a === nodes[1];
   function intoParts(list, out) {
     for (const n of list) {
@@ -530,7 +553,7 @@
     if (!long) nodes.forEach((n) => enhance(n, eager));
     else nodes.forEach((n, i) => {
       if (i >= target - 20) { enhance(n, true); return; }
-      dress(n); math(n); each(n, 'figure.mermaid', (f) => near.observe(f));
+      dress(n); math(n); each(n, 'figure.chart', (f) => near.observe(f));
     });
     doc.append(frag);
     flushDrawings();
@@ -563,7 +586,7 @@
         intoParts(fresh, parts);
         doc.append(...parts.slice(from + 1));
         parts.slice(from + 1).forEach((x) => near.observe(x));
-        fresh.forEach((n) => each(n, 'figure.mermaid', (f) => near.observe(f)));
+        fresh.forEach((n) => each(n, 'figure.chart', (f) => near.observe(f)));
         nodes.push(...fresh);
       }
       joinCommands(); setFoot(p.next);
@@ -1003,12 +1026,14 @@
     stage.className = 'stage' + (source.matches('.mmd') ? ' sheet mmd' : '');
     stage.removeAttribute('loading'); stage.removeAttribute('width'); stage.removeAttribute('height');
     const box = source.getBoundingClientRect();
-    const nw = source.naturalWidth || box.width, nh = source.naturalHeight || box.height;
+    // A chart that was made smaller or scrolls is shown whole.
+    const whole = source.querySelector?.('svg')?.viewBox?.baseVal;
+    const nw = source.naturalWidth || Math.max(box.width, whole?.width || 0), nh = source.naturalHeight || Math.max(box.height, whole?.height || 0);
     const vector = source.matches('.mmd') || /\.svg/i.test(source.dataset?.path || '');
     const k = Math.min((innerWidth - 96) / nw, (innerHeight - 96) / nh, vector ? 3 : 1);
     stage.style.width = nw + 'px'; stage.style.height = nh + 'px';
     const svg = stage.querySelector?.('svg');
-    if (svg) { svg.style.maxWidth = 'none'; svg.setAttribute('width', '100%'); svg.setAttribute('height', '100%'); }
+    if (svg) { svg.style.maxWidth = 'none'; svg.style.minWidth = '0'; svg.setAttribute('width', '100%'); svg.setAttribute('height', '100%'); }
     Object.assign(view, { k, fit: k, x: (innerWidth - nw * k) / 2, y: (innerHeight - nh * k) / 2 });
     zoom.replaceChildren(stage);
     place(false);
@@ -1072,7 +1097,7 @@
       if (mode) root.dataset.outline = mode;
       layout();
     });
-    doc.querySelectorAll('figure.mermaid').forEach((f) => { if (f._theme && f._theme !== root.dataset.theme) drawMermaid(f, renderToken); });
+    doc.querySelectorAll('figure.chart').forEach((f) => { if (f._theme && f._theme !== root.dataset.theme) drawChart(f, renderToken); });
   }
 
   function scrollPage(dir) {

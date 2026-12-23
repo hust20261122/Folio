@@ -31,14 +31,16 @@ enum PageChecks {
                         }
                     } catch { count += 1; failed += 1; print("✗ \(name): \(error)") }
                 }
-                for (i, t) in Theme.all.enumerated() where only == nil || only == "layout" || i == 0 {
+                for (i, t) in Theme.all.enumerated() where only == nil || only == "layout" || only == "charts" || i == 0 {
                     reader.setStyle(theme: t, type: Typography(), outline: true)
                     // The first call waits until the page is there.
                     while (try? await reader.webView.evaluateJavaScript("!!window.folio && document.documentElement.dataset.theme == '\(t.id)'") as? Bool) != true { try? await Task.sleep(for: .milliseconds(20)) }
                     window.setContentSize(NSSize(width: i % 2 == 0 ? 920 : 1440, height: 1000))
+                    if i == 0, only == nil || only == "charts" { await script("first charts", chartTools + firstCharts) }
                     if only == nil || only == "layout" { await script(t.name, layout) }
+                    if only == nil || only == "charts" { await script(t.name, chartTools + chartColours) }
                 }
-                for (name, js) in [("places", places), ("find", finding), ("update", updates), ("speed", speed)] where only == nil || only == name { await script(name, js) }
+                for (name, js) in [("places", places), ("find", finding), ("update", updates), ("speed", speed), ("charts", chartTools + charts)] where only == nil || only == name { await script(name, js) }
                 print(failed == 0 ? "✓ \(count) page checks passed" : "\(failed) of \(count) page checks failed")
                 exit(failed == 0 ? 0 : 1)
             }
@@ -158,5 +160,65 @@ enum PageChecks {
     const time = async (n) => { const t = performance.now(); await folio.load(P(code(n))); void doc.offsetHeight; return performance.now() - t; };
     await time(200); const small = await time(90), large = await time(900);
     ok(large < Math.max(small * 30, 900), 'ten times the code takes about ten times as long', `${Math.round(small)} → ${Math.round(large)} ms`);
+    """#
+
+    private static let chartTools = #"""
+    const chart = (text) => '```mermaid\n' + text + '\n```';
+    const figs = () => [...doc.querySelectorAll('figure.chart')];
+    async function drawn(texts) {
+      await folio.load(P('# 图\n\n' + texts.map(chart).join('\n\n')));
+      for (const f of figs()) { f.scrollIntoView(); for (let i = 0; i < 100 && !f.matches('.ready, .failed'); i++) await sleep(20); }
+      return figs();
+    }
+    """#
+
+    /// Has to come first: Mermaid used to go over the whole page by itself, once, as soon as it was loaded.
+    private static let firstCharts = #"""
+    // Charts further down are left alone until one gets near them.
+    await folio.load(P('# 图\n\n' + Array.from({ length: 24 }, (_, i) => chart(`flowchart TD\n  A[${i}] --> B{判断} --> C[结束]`) + '\n\n一段。').join('\n\n')));
+    await sleep(600);
+    ok(figs().some((f) => f.matches('.ready')) && figs().every((f) => f.matches('.ready') || f.textContent.includes('flowchart TD')) && !/Syntax error/.test(doc.textContent), 'charts that are not drawn yet show their text', figs().map((f) => f.className).join());
+    """#
+
+    private static let charts = #"""
+    let [f] = await drawn(['flowchart LR\n  A[直] --> B(圆) --> C([两头圆])']);
+    const radius = [...f.querySelectorAll('.node rect')].map((r) => parseFloat(getComputedStyle(r).rx)), tall = f.querySelectorAll('.node rect')[2]?.height.baseVal.value;
+    ok(radius[0] < radius[1] && Math.abs(radius[2] - tall / 2) < 1, 'corners tell the shapes apart', radius.join() + ' of ' + tall);
+
+    const words = (x) => [...x.querySelectorAll('.node, .edgeLabel, .cluster-label')].map((n) => n.textContent.replace(/\s+/g, '')).join('|');
+    const loose = [
+      ['A[读取(a.json)] --> B', '读取(a.json)'], ['A[点 "好" 按钮] --> B', '点"好"按钮'], ['A -->|失败(重试)| B', '失败(重试)'], ['A -- 是 (ok) --> B[/api/x]', '/api/x'],
+      ['start --> end', 'end'], ['A[arr[0]] --> B(f(x, y)) & C([全部(完)])', 'f(x,y)'], ['subgraph 服务(核心)\n  A --> B\n  end', '服务(核心)'], ['A{x == "ok"?} -.-> B[(库 (主))]', '库(主)'],
+    ];
+    const got = await drawn(loose.map((x) => 'flowchart TD\n  ' + x[0]));
+    loose.forEach(([text, want], i) => ok(got[i].matches('.ready') && words(got[i]).includes(want), 'missing quotes: ' + text.split('\n')[0], words(got[i]) || got[i].textContent.slice(0, 80)));
+
+    [f] = await drawn(['flowchart TD\n  A --> --> B\n  C ]] D']);
+    ok(f.matches('.failed') && f.querySelector('figcaption')?.textContent.includes('第 2 行') && f.querySelector('pre')?.textContent.includes('C ]] D'), 'a chart beyond help shows its text and says why', f.textContent.slice(0, 120));
+
+    [f] = await drawn(['flowchart LR\n  ' + Array.from({ length: 16 }, (_, i) => `N${i}[步骤 ${i}]`).join(' --> ')]);
+    const box = f.querySelector('.mmd'), svg = box.querySelector('svg'), scale = svg.getBoundingClientRect().width / svg.viewBox.baseVal.width;
+    await sleep(50);
+    ok(scale > .7 && box.scrollWidth > box.clientWidth && box.matches('.more') && document.documentElement.scrollWidth <= innerWidth, 'a wide chart stays readable and scrolls', scale);
+    box.scrollLeft = 1e5; await sleep(60);
+    ok(!box.matches('.more'), 'nothing fades at its end');
+
+    [f] = await drawn(['flowchart TD\n  X[起点甲] --> A & B\n  subgraph g [一个组的名字]\n    A --> B\n  end']);
+    const name = f.querySelector('.cluster-label'), path = f.querySelector('.edgePaths');
+    ok(name && path.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING, 'the name of a group lies above the lines');
+    """#
+
+    private static let chartColours = #"""
+    const pen = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+    const light = (colour) => { pen.clearRect(0, 0, 1, 1); pen.fillStyle = colour; pen.fillRect(0, 0, 1, 1); const [r, g, b] = [...pen.getImageData(0, 0, 1, 1).data].map((v) => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
+    const contrast = (a, b) => { const [x, y] = [light(a), light(b)].sort((p, q) => q - p); return (x + .05) / (y + .05); };
+    const all = await drawn([
+      'flowchart LR\n  A[甲] --> B{乙}', '%%{init: {"theme":"dark"}}%%\nflowchart LR\n  A[甲] --> B{乙}', '%%{init: {"theme":"base","themeVariables":{"primaryColor":"#111","primaryTextColor":"#222"}}}%%\nflowchart LR\n  A[甲] --> B{乙}',
+      '---\nconfig:\n  theme: forest\n---\nflowchart LR\n  A[甲] --> B{乙}', 'flowchart LR\n  A[甲] --> B{乙}\n  style A fill:#fffde7\n  classDef dark fill:#263238\n  class B dark',
+    ]);
+    all.forEach((f, i) => {
+      const worst = Math.min(...[...f.querySelectorAll('.node')].map((n) => contrast(getComputedStyle(n.querySelector('text')).fill, getComputedStyle(n.querySelector('rect, polygon')).fill)));
+      ok(f.matches('.ready') && worst >= 4.5, 'words in chart ' + i + ' can be read', worst);
+    });
     """#
 }

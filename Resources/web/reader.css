@@ -240,7 +240,7 @@ a > code { color: inherit; }
 .swatch { display: inline-block; width: .78em; height: .78em; border-radius: .22em; margin-right: .4em; background: var(--c); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 18%, transparent); vertical-align: -.06em; }
 
 figure.code { position: relative; background: var(--surface); border-radius: 12px; }
-figure.code pre, figure.mermaid pre { margin: 0; padding: 15px 18px; overflow-x: auto; outline: none; font: calc(var(--fs) * .84)/1.62 var(--font-code); tab-size: 4; border-radius: 12px; }
+figure.code pre, figure.chart pre { margin: 0; padding: 15px 18px; overflow-x: auto; outline: none; font: calc(var(--fs) * .84)/1.62 var(--font-code); tab-size: 4; border-radius: 12px; }
 pre > code { font-size: inherit; font-family: inherit; }
 figure.code figcaption {
   position: absolute; right: 8px; top: 8px; z-index: 1; display: grid; align-items: center; justify-items: end;
@@ -334,15 +334,21 @@ p.figure:has(.broken)::after { content: none; }
 .katex { font-size: 1.12em; }
 .math-error { font-family: var(--font-code); font-size: .86em; color: var(--c-red); background: color-mix(in srgb, var(--c-red) 9%, transparent); padding: .1em .4em; border-radius: 5px; white-space: pre-wrap; }
 
-figure.mermaid { margin: 1.7em 0; text-align: center; }
-figure.mermaid:not(.failed) pre { opacity: .35; }
-figure.mermaid pre { text-align: left; background: var(--surface); }
-figure.mermaid.ready { animation: enter .3s; }
-.mmd { cursor: zoom-in; }
+figure.chart { margin: 1.7em 0; text-align: center; }
+figure.chart:not(.failed) pre { opacity: .35; }
+figure.chart pre { text-align: left; background: var(--surface); }
+figure.chart.ready { animation: enter .3s; }
+figure.chart figcaption { margin-bottom: 8px; font: 12px/1.5 var(--font-ui); color: var(--text-3); text-align: left; }
+.mmd { cursor: zoom-in; overflow: auto hidden; overscroll-behavior-x: contain; }
+.mmd.more { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 56px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 56px), transparent); }
+.mmd.stage { overflow: visible; }
 .mmd svg { max-width: 100%; display: block; margin: 0 auto; }
-.mmd .node rect, .mmd rect.actor { rx: 8px; ry: 8px; }
+/* Corners tell steps apart: square [ ], round ( ), and ([ ]) with round ends, which brings a radius of its own. */
+.mmd .node rect:not([rx]) { rx: 3px; ry: 3px; }
+.mmd .node rect[rx="5"] { rx: 12px; ry: 12px; }
+.mmd rect.actor { rx: 8px; ry: 8px; }
 .mmd .edgeLabel rect { stroke: none; }
-:is(#doc, .part) > figure.mermaid { margin-inline: calc((100% - var(--wide)) / 2); }
+:is(#doc, .part) > figure.chart { margin-inline: calc((100% - var(--wide)) / 2); }
 
 /* ───────────── Footnotes & popover ───────────── */
 

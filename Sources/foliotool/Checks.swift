@@ -116,7 +116,11 @@ enum Checks {
         // Code
         html("```ts title=\"a.ts\"\nx\n```", has: "titled", "a.ts", "data-lang=\"ts\"")
         html("```12:40:src/app/a.tsx\nx\n```", has: "src/app/a.tsx · 12–40", "data-lang=\"tsx\"")
-        html("```mermaid\ngraph TD\n```", has: "class=\"mermaid\"")
+        html("```mermaid\ngraph TD\n```", has: "<figure class=\"chart\"")
+        for f in ["Mermaid", "mmd", "flowchart", "{mermaid}", "{.mermaid}", "mermaid title=\"x\""] { html("```\(f)\nflowchart LR\n  A --> B\n```", has: "<figure class=\"chart\"") }
+        html("::: mermaid\ngraph TD\n  A --> B\n:::\n\n后", has: "<figure class=\"chart\"", "<p>后</p>", not: [":::"])
+        html("```graph\n1 2 3\n```\n\n```\ngraph TD\n```", has: "data-lang=\"graph\"", not: ["class=\"chart\""])
+        html("```{.python .numberLines}\nx\n```\n\n```{r, echo=FALSE}\ny\n```", has: "data-lang=\"python\"", "data-lang=\"r\"")
         html("颜色 `#4B55C8`", has: "class=\"swatch\"")
         html("```\n<script>alert(1)</script>\n```", has: "&lt;script&gt;")
         html("| a | b |\n|---|--:|\n| 1 | 2 |", has: "<div class=\"table\"><table>", "text-align:right")

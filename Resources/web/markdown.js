@@ -338,6 +338,21 @@
     return true;
   }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
 
+  // ::: mermaid … ::: (Azure DevOps)
+  md.block.ruler.before('fence', 'chart_container', (state, startLine, endLine, silent) => {
+    const lineAt = (n) => state.src.slice(state.bMarks[n] + state.tShift[n], state.eMarks[n]);
+    if (!/^:{3,}\s*\{?\.?mermaid\}?\s*$/i.test(lineAt(startLine))) return false;
+    let next = startLine;
+    while (++next < endLine && !/^:{3,}\s*$/.test(lineAt(next)));
+    if (next >= endLine) return false;
+    if (silent) return true;
+    const t = state.push('fence', 'code', 0);
+    t.info = 'mermaid'; t.markup = ':::'; t.map = [startLine, next + 1];
+    t.content = state.getLines(startLine + 1, next, state.sCount[startLine], true);
+    state.line = next + 1;
+    return true;
+  }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
+
   // %% Obsidian comment %%
   md.block.ruler.before('fence', 'obsidian_comment', (state, startLine, endLine, silent) => {
     const lineAt = (n) => state.src.slice(state.bMarks[n] + state.tShift[n], state.eMarks[n]).trim();
@@ -590,7 +605,9 @@
   // ```ts title="a.ts" · ```ts:src/a.ts · ```12:40:src/a.ts (agent citations)
   function parseInfo(info) {
     info = (info || '').trim();
-    let title = '', lang = (info.split(/[\s{]/)[0] || '');
+    // {mermaid}, {.python .numberLines}, {r, echo=FALSE}
+    const braced = /^\{(?:[^}]*?\s)??\.([\w+#-]+)|^\{([\w+#-]+)(?=[\s,}])/.exec(info);
+    let title = '', lang = braced ? braced[1] || braced[2] : info.split(/[\s{]/)[0] || '';
     const named = /(?:title|file(?:name)?)\s*=\s*(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(info);
     if (named) title = named[1] || named[2] || named[3];
     const cite = /^(\d+):(\d+):(.+)$/.exec(info);
@@ -607,11 +624,68 @@
     return { lang: lang.replace(/^\{?\.?/, '').replace(/\}$/, '').toLowerCase(), title };
   }
 
+  // ───────────────────────────── Charts ─────────────────────────────
+
+  const CHART_LANG = new Set(['mmd', 'mermaidjs', 'flowchart', 'graph', 'flow', 'diagram']);
+  const CHART_START = String.raw`^\s*(?:---\n[\s\S]*?\n---\s*\n\s*)?(?:%%.*\n\s*)*`;
+  const CHART_HEAD = new RegExp(CHART_START + String.raw`(?:(?:flowchart|graph)(?:-elk)?\s+(?:TB|TD|BT|RL|LR)|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|mindmap|journey|gitGraph|timeline)\b`);
+  const FLOW_HEAD = new RegExp(CHART_START + String.raw`(?:flowchart|graph)\b`);
+  /** Mermaid goes by several names; the vaguer ones have to look like it. */
+  const isChart = (lang, content) => lang === 'mermaid' || (CHART_LANG.has(lang) && CHART_HEAD.test(content));
+
+  const SHAPES = ['((( )))', '(( ))', '([ ])', '[[ ]]', '[( )]', '{{ }}', '[/ /]', '[/ \\]', '[\\ \\]', '[\\ /]', '[ ]', '( )', '{ }', '> ]'].map((x) => x.split(' '));
+  const quoted = (text) => {
+    const t = text.trim();
+    return /^"[^"]*"$/.test(t) ? t : `"${t.replace(/^"([\s\S]*)"$/, '$1').replace(/"/g, '#quot;')}"`;
+  };
+  /**
+   * Agents often leave out the quotes a flowchart needs around brackets and quotation marks, or call a node `end`.
+   * Returns the text with those put right, for a second try at a chart that could not be read; null for other charts.
+   */
+  function mendFlowchart(src) {
+    if (!FLOW_HEAD.test(src)) return null;
+    let begun = false;
+    return src.split('\n').map((line) => {
+      if (!begun) { begun = /^\s*(?:flowchart|graph)\b/.test(line); return line; }
+      if (/^\s*(?:%%|classDef\s|linkStyle\s|click\s|direction\s|end\s*;?\s*$|$)/.test(line)) return line;
+      if (/^\s*(?:style|class)\s/.test(line)) return line.replace(/\bend\b/g, 'end_');
+      const group = /^(\s*subgraph\s+)(.+?)\s*$/.exec(line);
+      if (group) {
+        const named = /^([^\s[\]"()]+)\s*\[(.+)\]$/.exec(group[2]);
+        if (named) return `${group[1]}${named[1]}[${quoted(named[2])}]`;
+        return /^[\p{L}\p{N}_ -]+$/u.test(group[2]) ? line : group[1] + quoted(group[2]);
+      }
+      let out = '', rest = line;
+      const take = (n, text = rest.slice(0, n)) => { out += text; rest = rest.slice(n); };
+      while (rest) {
+        let m = /^"[^"]*"|^@\{[^}]*\}|^[<ox]?(?:--+[->ox]|==+[=>ox]|-\.+-[>ox]?)/.exec(rest);
+        if (m) { take(m[0].length); continue; }
+        if ((m = /^\|([^|]*)\|/.exec(rest))) { take(m[0].length, `|${quoted(m[1])}|`); continue; }
+        // A -- words --> B
+        if ((m = /^(--|==|-\.)\s+(\S.*?)\s*(--+[->ox]|==+[=>ox]|\.+-[>ox]?)(?=\s|$)/.exec(rest))) { take(m[0].length, `${m[1]} ${quoted(m[2])} ${m[3]}`); continue; }
+        if (!(m = /^[\p{L}\p{N}_]+(?:-[\p{L}\p{N}_]+)*/u.exec(rest))) { take(1); continue; }
+        const id = m[0], safe = id === 'end' ? 'end_' : id, after = rest.slice(id.length);
+        let end = -1, shape;
+        for (shape of SHAPES) {
+          if (!after.startsWith(shape[0])) continue;
+          // The label ends at the first closing bracket that is followed by something other than more text.
+          for (end = after.indexOf(shape[1], shape[0].length); end >= 0; end = after.indexOf(shape[1], end + 1)) {
+            if (/^\s*(?:$|;|&|:::|@\{|[<ox]?(?:--|==|-\.))/.test(after.slice(end + shape[1].length))) break;
+          }
+          if (end >= 0) break;
+        }
+        if (end >= 0) take(id.length + end + shape[1].length, safe + shape[0] + quoted(after.slice(shape[0].length, end)) + shape[1]);
+        else take(id.length, id === 'end' && !after.startsWith('@{') ? 'end_["end"]' : safe);
+      }
+      return out;
+    }).join('\n');
+  }
+
   function codeBlock(content, info) {
     const { lang, title } = parseInfo(info);
     content = content.replace(/\n$/, '');
     if (lang === 'math' || lang === 'latex-math' || lang === 'katex') return `<div class="math-block">${mathSpan(content, true)}</div>\n`;
-    if (lang === 'mermaid') return `<figure class="mermaid" data-src="${escapeHtml(content)}"><pre><code>${escapeHtml(content)}</code></pre></figure>\n`;
+    if (isChart(lang, content)) return `<figure class="chart" data-src="${escapeHtml(content)}"><pre><code>${escapeHtml(content)}</code></pre></figure>\n`;
     const label = title || lang;
     return `<figure class="code${title ? ' titled' : ''}" data-lang="${escapeHtml(lang)}">` +
       `<figcaption><span>${escapeHtml(label)}</span><button class="copy" type="button" aria-label="拷贝代码"></button></figcaption>` +
@@ -717,5 +791,5 @@
     return { blocks, props, headings: env.headings || [] };
   }
 
-  window.FolioMarkdown = { parse, isCJK, slugify, escapeHtml };
+  window.FolioMarkdown = { parse, isCJK, slugify, escapeHtml, mendFlowchart };
 })();
