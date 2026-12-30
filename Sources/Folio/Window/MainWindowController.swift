@@ -79,7 +79,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate, NSWindo
                 self.listItem.isCollapsed = !wanted
             }.store(in: &bag)
         // Choosing a shelf only makes sense with the panes in view (a folder dropped in focus mode, for example).
-        model.$collection.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in if let self, self.focused { self.toggleFocusMode() } }.store(in: &bag)
+        model.picked.receive(on: DispatchQueue.main).sink { [weak self] _ in if let self, self.focused { self.toggleFocusMode() } }.store(in: &bag)
 
         model.$theme.sink { [weak window] t in
             window?.appearance = NSAppearance(named: t.isDark ? .darkAqua : .aqua)

@@ -94,6 +94,7 @@ CommonMark 与 GitHub 扩展（表格、任务、删除线、提示框、脚注�
 ```bash
 swift run foliotool check
 swift run foliotool page
+FOLIO_CHECK=1 swift run Folio   # 在真实窗口里点链接，核对列表和侧栏是否跟上；用临时资料库，窗口不显示
 ```
 
 ## 第三方组件

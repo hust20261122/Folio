@@ -32,6 +32,13 @@ public enum Links {
         return FileManager.default.fileExists(atPath: std) ? std : nil
     }
 
+    /// The path as it is on the disk: names in their own letters, no symbolic links.
+    public static func real(_ path: String) -> String? {
+        guard let p = realpath(path, nil) else { return nil }
+        defer { free(p) }
+        return (String(cString: p) as NSString).standardizingPath
+    }
+
     /// The file a link names, with or without its `.md`.
     public static func neighbour(_ raw: String, from dir: String) -> String? {
         resolve(raw, from: dir) ?? resolve(raw + ".md", from: dir)

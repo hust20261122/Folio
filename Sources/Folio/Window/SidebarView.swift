@@ -39,6 +39,8 @@ struct SidebarView: View {
             }
             .focusable().focused($focused).focusEffectDisabled()
             .onMoveCommand { move($0, rows, proxy) }
+            // A link may lead to a project further down.
+            .onChange(of: model.collection) { proxy.scrollTo(SidebarRow.id($1)) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack {
@@ -77,10 +79,12 @@ struct SidebarView: View {
             var fresh: [String: Int] = [:]
             for d in model.snapshot.docs where model.unread.contains(d.path) { if let p = d.projectPath { fresh[p, default: 0] += 1 } }
             let all = model.expanded.contains("projects:all") || projects.count <= 12
-            out += (all ? projects[...] : projects.prefix(10)).map {
+            // The one in view is always among them.
+            let shown = projects.enumerated().filter { all || $0 < 10 || model.collection == .project(path: $1.path, agent: nil) }.map(\.element)
+            out += shown.map {
                 SidebarRow(title: $0.title, icon: .tile(model.tint(path: $0.path)), shelf: .project(path: $0.path, agent: nil), count: fresh[$0.path] ?? 0, strong: true, path: $0.path)
             }
-            if !all { out.append(SidebarRow(more: "其余 \(projects.count - 10) 个项目", branch: "projects:all")) }
+            if shown.count < projects.count { out.append(SidebarRow(more: "其余 \(projects.count - shown.count) 个项目", branch: "projects:all")) }
         }
         if !model.snapshot.agents.isEmpty, section("来源") { for g in model.snapshot.agents {
             let key = "agent:" + g.id, open = model.expanded.contains(key)
@@ -167,10 +171,11 @@ struct SidebarRow: Identifiable, Equatable {
     var open = false
     var path: String?
 
+    static func id(_ s: Shelf) -> String { "\(s)" }
     init(header: String, open: Bool) { id = "header:" + header; title = header; isHeader = true; self.open = open; branch = "closed:" + header }
     init(more: String, branch: String) { id = branch; title = more; icon = .symbol("ellipsis"); self.branch = branch }
     init(title: String, icon: Icon, shelf: Shelf, count: Int = 0, strong: Bool = false, depth: Int = 0, branch: String? = nil, open: Bool = false, path: String? = nil) {
-        id = "\(shelf)"
+        id = SidebarRow.id(shelf)
         self.title = title; self.icon = icon; self.shelf = shelf; self.count = count; self.strong = strong
         self.depth = depth; self.branch = branch; self.open = open; self.path = path
     }

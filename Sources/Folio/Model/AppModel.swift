@@ -38,7 +38,11 @@ final class AppModel: ObservableObject {
     var reading: Doc? { isHome ? nil : current }
 
     private let indexer: Indexer
-    private var history: [String] = [], cursor = -1
+    /// A document that was read ("" for the 今日 page) and the list it was read from.
+    private struct Step { let path: String; var shelf: Shelf }
+    private var history: [Step] = [], cursor = -1
+    /// Read while 新产出 was in view: they keep their rows there until it is chosen anew.
+    private var kept: Set<String> = []
     private var loadToken = 0
     private let keyQueue = DispatchQueue(label: "folio.keys", qos: .userInitiated)
     /// The document the page already holds although nobody has opened it yet.
@@ -46,6 +50,10 @@ final class AppModel: ObservableObject {
     /// Whether the page shows `current`; `onPageReady` tells when it does.
     private(set) var pageReady = true
     var onPageReady: (() -> Void)?
+    /// A shelf was picked by hand, as opposed to one that came along with a document.
+    let picked = PassthroughSubject<Void, Never>()
+    /// A document was opened from somewhere else than the list, which now has to show its row.
+    let arrived = PassthroughSubject<Void, Never>()
     private var strays: [String: Doc?] = [:]
     private var outsideWatcher: Watcher?
     private var appearance: NSKeyValueObservation?
@@ -138,7 +146,7 @@ final class AppModel: ObservableObject {
 
     func showHome(record: Bool = true) {
         if record, !isHome { remember("") }
-        if collection != .today { collection = .today }
+        if collection != .today { collection = .today; picked.send() }
         isHome = true
         prepare()
     }
@@ -163,13 +171,18 @@ final class AppModel: ObservableObject {
 
     func choose(_ s: Shelf) {
         if s == .today { showHome(); return }
-        if collection != s { collection = s }
-        if let only = onlyDoc(in: s) { open(only) }
+        if collection != s {
+            leave()
+            if s == .unread { kept = [] }
+            collection = s
+            picked.send()
+        }
+        if let only = onlyDoc(in: s) { open(only, stay: true) }
         else if isHome {
             if let c = current { remember(c.path); isHome = false }
-            else if let p = store.state.lastDocument, FileManager.default.fileExists(atPath: p) { open(path: p) }
-            else if let first = docs(in: s).first { open(first) }
-            else { open(path: AppModel.guide) }
+            else if let p = store.state.lastDocument, FileManager.default.fileExists(atPath: p) { open(path: p, stay: true) }
+            else if let first = docs(in: s).first { open(first, stay: true) }
+            else { open(path: AppModel.guide, stay: true) }
         }
     }
 
@@ -193,7 +206,7 @@ final class AppModel: ObservableObject {
         let all = snapshot.docs
         switch c {
         case .today, .all: return all
-        case .unread: return all.filter { unread.contains($0.path) }
+        case .unread: return all.filter { unread.contains($0.path) || (collection == .unread && kept.contains($0.path)) }
         case .recent:
             let byPath = Dictionary(uniqueKeysWithValues: all.map { ($0.path, $0) })
             return store.state.opened.sorted { $0.value > $1.value }.prefix(100).compactMap { byPath[$0.key] ?? stray($0.key) }
@@ -243,13 +256,18 @@ final class AppModel: ObservableObject {
 
     // MARK: Opening
 
-    func open(_ doc: Doc, record: Bool = true, query: String? = nil, line: Int? = nil, hash: String? = nil) {
+    /// Wherever a document is opened from (a link, ⌘K, the next one, going back), the list and the sidebar come along.
+    /// - stay: the shelf or its row has just been picked, so the shelf is not to change, whether it has the document or not.
+    /// - shelf: where the document was read before, when going back to it.
+    func open(_ doc: Doc, record: Bool = true, query: String? = nil, line: Int? = nil, hash: String? = nil, stay: Bool = false, shelf: Shelf? = nil) {
         let loaded = doc.path == current?.path && query == nil && line == nil
         if loaded, !isHome {
             if let hash, !hash.isEmpty { reader.jump(hash) }
             return
         }
         if record { remember(doc.path) }
+        if !stay { reveal(doc, shelf) }
+        if collection == .unread, unread.contains(doc.path) { kept.insert(doc.path) }
         let ready = prepared.flatMap { $0.doc == doc && query == nil && line == nil ? $0 : nil }
         prepared = nil
         if !loaded { pageReady = ready?.shown == true; current = doc }
@@ -273,22 +291,46 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Turns to a shelf that has the document: the one it was read in before, the one in view, its project, or all there is.
+    private func reveal(_ doc: Doc, _ before: Shelf?) {
+        // Whoever reads from 今日 has no list in view and gets none.
+        let project = doc.projectPath.map { Shelf.project(path: $0, agent: nil) }
+        let to = before == .today || (before == nil && collection == .today) ? .today
+            : [before, collection, project, .all].compactMap { $0 }.first { $0 != .today && has($0, doc) } ?? .recent
+        if to != .today, let k = kind, k != doc.kind { kind = nil }
+        if collection != to { collection = to }
+        if history.indices.contains(cursor), history[cursor].path == doc.path { history[cursor].shelf = to }
+        arrived.send()
+    }
+    private func has(_ s: Shelf, _ doc: Doc) -> Bool {
+        // Opening a document puts it among the recent ones.
+        s == .recent || (s == .unread && kept.contains(doc.path)) || docs(in: s).contains { $0.path == doc.path }
+    }
+
     /// Adds a step to the history; "" is the 今日 page.
     private func remember(_ path: String) {
+        leave()
         if cursor < history.count - 1 { history.removeSubrange((cursor + 1)...) }
-        if history.last != path { history.append(path) }
+        if history.last?.path != path { history.append(Step(path: path, shelf: collection)) }
         if history.count > 200 { history.removeFirst() }
         cursor = history.count - 1
         refreshSteps()
     }
+    /// Before the list or the document changes: the shelf may have been changed by hand since the document was opened.
+    private func leave() {
+        guard !isHome, let c = current, history.indices.contains(cursor), history[cursor].path == c.path, history[cursor].shelf != collection, has(collection, c) else { return }
+        history[cursor].shelf = collection
+    }
     private func refreshSteps() { canGoBack = cursor > 0; canGoForward = cursor < history.count - 1 }
 
-    func open(path: String, record: Bool = true, hash: String? = nil) {
+    func open(path: String, record: Bool = true, hash: String? = nil, stay: Bool = false, shelf: Shelf? = nil) {
         let path = (path as NSString).standardizingPath
-        if let d = snapshot.docs.first(where: { $0.path == path }) { open(d, record: record, hash: hash); return }
+        func known(_ p: String) -> Doc? { snapshot.docs.first { $0.path == p } }
+        // A link may spell the name in other letters, or lead through a symbolic link: the same document all the same.
+        if let d = known(path) ?? Links.real(path).flatMap(known) { open(d, record: record, hash: hash, stay: stay, shelf: shelf); return }
         guard let d = outside(path) else { NSSound.beep(); return }
         strays[path] = d
-        open(d, record: record, hash: hash)
+        open(d, record: record, hash: hash, stay: stay, shelf: shelf)
     }
 
     /// Same as `outside`, remembered: shelves ask for these on every redraw.
@@ -371,9 +413,11 @@ final class AppModel: ObservableObject {
     func go(_ step: Int) {
         let next = cursor + step
         guard history.indices.contains(next) else { return }
+        leave()
         cursor = next
         refreshSteps()
-        if history[next].isEmpty { showHome(record: false) } else { open(path: history[next], record: false) }
+        let to = history[next]
+        if to.path.isEmpty { showHome(record: false) } else { open(path: to.path, record: false, shelf: to.shelf) }
     }
 
     private func follow(_ link: WebReader.Link) {

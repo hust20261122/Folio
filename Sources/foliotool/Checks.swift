@@ -194,6 +194,10 @@ enum Checks {
         expect(NameSearch.search("dsbj", docs: s.docs, keys: keys, limit: 5).first?.title == "读书笔记", "pinyin initials")
         expect(NameSearch.search("my read", docs: s.docs, keys: keys, limit: 5).first?.fileName == "README.md", "project + file name")
         expect(Links.wiki("读书笔记", from: home + "/Documents/claude/my-app/docs", docs: s.docs)?.title == "读书笔记", "wiki link")
+        let note = home + "/Documents/claude/my-app/docs"
+        try? FileManager.default.createSymbolicLink(atPath: home + "/short", withDestinationPath: note)
+        expect(Links.real(home + "/short") == Links.real(note) && Links.real(home + "/DOCUMENTS/Claude/MY-APP/docs")?.hasSuffix("/Documents/claude/my-app/docs") == true, "one path for one file", Links.real(home + "/short") ?? "nil")
+        expect(Links.real(home + "/nothing") == nil, "no path for no file")
         expect(Links.attachment("pic one.png", from: home + "/Documents/vault/笔记") != nil, "attachment from a sibling folder")
         expect(Links.resolve("docs/%E8%AE%BE%E8%AE%A1.md#x", from: home + "/Documents/claude/my-app/docs") != nil, "encoded, repository-relative link")
         let tagged = Indexer(config: LibraryConfig(home: home, roots: [home + "/Documents"], tags: [home + "/Documents/vault/笔记": "codex"]), cacheURL: nil).scanNow()

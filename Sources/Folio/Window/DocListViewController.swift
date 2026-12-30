@@ -72,6 +72,7 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
             if self.model.collection == .recent, !self.rows.contains(where: { if case .doc(let d) = $0 { d.path == path } else { false } }) { self.rebuild() }
             self.syncSelection(reveal: true)
         }.store(in: &bag)
+        model.arrived.receive(on: DispatchQueue.main).sink { [weak self] in self?.syncSelection(reveal: true) }.store(in: &bag)
         model.$unread.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshVisible() }.store(in: &bag)
         Publishers.CombineLatest3(model.$theme, model.$tints, model.$prefs.map(\.type.face).removeDuplicates()).receive(on: DispatchQueue.main).sink { [weak self] t, _, _ in
             guard let self else { return }
@@ -144,9 +145,19 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
         let path = model.current?.path
         let i = rows.firstIndex { if case .doc(let d) = $0 { d.path == path } else { false } }
         syncing = true
-        if let i { if table.selectedRow != i { table.selectRowIndexes([i], byExtendingSelection: false) }; if reveal { table.scrollRowToVisible(i) } }
+        if let i { if table.selectedRow != i { table.selectRowIndexes([i], byExtendingSelection: false) }; if reveal { show(row: i) } }
         else { table.deselectAll(nil) }
         syncing = false
+    }
+    /// A row in sight stays where it is; one from far away comes to the middle, with its neighbours around it.
+    private func show(row i: Int) {
+        let clip = scroll.contentView, row = table.rect(ofRow: i), top = scroll.contentInsets.top, height = clip.bounds.height - top - scroll.contentInsets.bottom
+        let room = NSRect(x: row.minX, y: clip.bounds.minY + top, width: row.width, height: height)
+        if room.contains(row) { return }
+        if room.intersects(row) || height < row.height { table.scrollRowToVisible(i); return }
+        let last = max(-top, table.frame.height - clip.bounds.height + scroll.contentInsets.bottom)
+        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: min(max(row.midY - height / 2 - top, -top), last).rounded()))
+        scroll.reflectScrolledClipView(clip)
     }
     private func scrollToTop() { table.scrollRowToVisible(0); scroll.contentView.scroll(to: NSPoint(x: 0, y: -scroll.contentInsets.top)); scroll.reflectScrolledClipView(scroll.contentView) }
 
@@ -201,7 +212,7 @@ final class DocListViewController: NSViewController, NSTableViewDataSource, NSTa
 
     func tableViewSelectionDidChange(_ n: Notification) {
         guard !syncing, table.selectedRow >= 0, case .doc(let d) = rows[table.selectedRow] else { return }
-        model.open(d)
+        model.open(d, stay: true)   // a row may outlive what brought it here, such as being unread
     }
 
     // MARK: Menus
